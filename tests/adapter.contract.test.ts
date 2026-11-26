@@ -1,0 +1,149 @@
+import { expect, it } from "vitest";
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { CodexAdapter } from "../apps/server/src/native/codex.ts";
+import { OpenCodeV2Adapter } from "../apps/server/src/native/opencode-v2.ts";
+import { ExternalAdapter } from "../apps/server/src/native/external.ts";
+import type { AdapterEvent, Harness } from "../packages/contracts/src/index.ts";
+
+async function fixture(source: string) {
+  const directory = await mkdtemp(join(tmpdir(), "workshop-contract-"));
+  const file = join(directory, "adapter");
+  await writeFile(file, "#!/usr/bin/env node\n" + source, { mode: 0o700 });
+  return { directory, file, cleanup: () => rm(directory, { recursive: true, force: true }) };
+}
+
+function harness(id: string): Harness {
+  return { id, name: id, version: "fixture", status: "available", capabilities: ["list", "create", "resume", "stream", "interrupt"] };
+}
+
+it("maps Codex App Server text and exact terminal status, filtering off-turn and reasoning items", async () => {
+  const mock = await fixture(`
+const assert = require("node:assert/strict");
+const line = require("node:readline").createInterface({input:process.stdin});
+const send = value => console.log(JSON.stringify(value));
+const notify = (method, props) => send({method,params:{threadId:"fixture",...props}});
+line.on("line", raw => {
+  const {id, method, params} = JSON.parse(raw);
+  const thread = {id:"fixture",cwd:process.cwd(),name:"Fixture"};
+  const response = result => send({id,result});
+  if (method === "initialize") return response({});
+  if (method === "thread/list") return response({data:[thread],nextCursor:null});
+  if (method === "thread/start") {
+    assert.equal(params.sandbox,"read-only");
+    return response({thread});
+  }
+  if (method === "turn/start") {
+    assert.equal(params.input[0].text,"query");
+    assert.equal(params.sandboxPolicy.type,"readOnly");
+    notify("item/agentMessage/delta",{turnId:"previous",delta:"stale"});
+    notify("item/reasoning/textDelta",{turnId:"turn",delta:"private"});
+    notify("item/agentMessage/delta",{turnId:"turn",delta:"hi"});
+    response({turn:{id:"turn"}});
+    notify("item/completed",{turnId:"turn",item:{id:"reply",type:"agentMessage",text:"hi"}});
+    notify("turn/completed",{turn:{id:"turn",status:"completed"}});
+  }
+});
+`);
+  const adapter = new CodexAdapter(harness("codex"), mock.file, mock.directory);
+  try {
+    expect(await adapter.list()).toHaveLength(1);
+    const session = await adapter.create({ cwd: mock.directory, title: "Fixture" });
+    const seen: AdapterEvent[] = [];
+    await adapter.send(session, "query", value => seen.push(value));
+    await expect.poll(() => seen.map(value => value.kind)).toEqual(["text", "text", "turn"]);
+    expect(seen[0]).toEqual({ kind: "text", text: "hi", mode: "delta" });
+    expect(seen[2]).toMatchObject({ state: "completed" });
+  } finally {
+    await adapter.close();
+    await mock.cleanup();
+  }
+});
+
+it("authenticates to OpenCode v2, correlates the admitted inbox item and reads SSE", async () => {
+  const mock = await fixture(`
+const assert = require("node:assert/strict");
+const http = require("node:http");
+let stream;
+const emit = (type,data) => stream.write("data: "+JSON.stringify({type,id:type,data})+"\\n\\n");
+const session = {id:"fixture", title:"Fixture", location:{directory:process.cwd()}};
+const server = http.createServer(async (req,res) => {
+  const auth = "Basic "+Buffer.from("opencode:"+process.env.OPENCODE_PASSWORD).toString("base64");
+  assert.equal(req.headers.authorization,auth);
+  const path=req.url.split("?")[0];
+  if (path==="/api/event") {
+    stream=res;
+    res.writeHead(200,{"Content-Type":"text/event-stream"});
+    emit("server.connected",{});
+    return;
+  }
+  const json = value => {res.setHeader("Content-Type","application/json");res.end(JSON.stringify(value));};
+  if (path==="/api/session" && req.method==="GET") return json({data:[session],cursor:{next:null}});
+  if (path==="/api/session/active") return json({data:{}});
+  if (path==="/api/session" || path==="/api/session/fixture") return json({data:session});
+  if (path==="/api/session/fixture/prompt") {
+    let raw=""; for await(const chunk of req) raw+=chunk;
+    assert.equal(JSON.parse(raw).delivery,"queue");
+    emit("session.inbox.delivered",{sessionID:"fixture",inboxID:"other"});
+    emit("session.text.delta",{sessionID:"fixture",delta:"other turn"});
+    emit("session.inbox.delivered",{sessionID:"fixture",inboxID:"inbox"});
+    emit("session.reasoning.delta",{sessionID:"fixture",delta:"private"});
+    emit("session.text.delta",{sessionID:"fixture",delta:"hi"});
+    json({data:{id:"inbox"}});
+    emit("session.text.ended",{sessionID:"fixture",text:"hi"});
+    emit("session.execution.succeeded",{sessionID:"fixture"});
+    return;
+  }
+  res.writeHead(404).end();
+});
+server.listen(0,"127.0.0.1",()=>console.log("server listening on http://127.0.0.1:"+server.address().port));
+`);
+  const adapter = new OpenCodeV2Adapter(harness("opencode-v2"), mock.file, mock.directory);
+  try {
+    expect(await adapter.list()).toHaveLength(1);
+    const session = await adapter.create({ cwd: mock.directory, title: "Fixture" });
+    const seen: AdapterEvent[] = [];
+    await adapter.send(session, "query", value => seen.push(value));
+    await expect.poll(() => seen.map(value => value.kind)).toEqual(["text", "text", "turn"]);
+    expect(seen[0]).toEqual({ kind: "text", text: "hi", mode: "delta" });
+    expect(seen[2]).toMatchObject({ state: "completed" });
+  } finally {
+    await adapter.close();
+    await mock.cleanup();
+  }
+});
+
+it("negotiates and streams the explicitly registered external protocol", async () => {
+  const mock = await fixture(`
+const line=require("node:readline").createInterface({input:process.stdin});
+line.on("line",raw=>{
+  const {id,method,params}=JSON.parse(raw);
+  const response=result=>console.log(JSON.stringify({id,result}));
+  if (method==="initialize") return response({protocol:1,version:"1.0"});
+  if (method==="session/list") return response([]);
+  if (method==="session/create") return response({...params,nativeId:"fixture"});
+  if (method==="turn/start") {
+    response({});
+    const emit=event=>console.log(JSON.stringify({method:"event",params:{streamId:params.streamId,event}}));
+    emit({kind:"text",text:"external result",mode:"final"});
+    emit({kind:"turn",state:"completed"});
+  }
+});
+`);
+  const adapter = new ExternalAdapter({ id: "external-fixture", name: "Fixture", command: mock.file, args: [], env: [] }, mock.directory);
+  try {
+    assert.equal(adapter.harness.status, "registered");
+    expect(await adapter.list()).toEqual([]);
+    assert.equal(adapter.harness.status, "available");
+    const session = await adapter.create({ cwd: mock.directory, title: "External fixture" });
+    const seen: AdapterEvent[] = [];
+    await adapter.send(session, "query", value => seen.push(value));
+    await expect.poll(() => seen.map(value => value.kind)).toEqual(["text", "turn"]);
+    expect(seen[0]).toMatchObject({ text: "external result" });
+  } finally {
+    await adapter.close();
+    await mock.cleanup();
+  }
+});
