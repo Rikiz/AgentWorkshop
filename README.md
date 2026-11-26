@@ -4,14 +4,17 @@
 
 ## 本机启动
 
-需要 Node.js 22.13 或更新版本、pnpm 11、Git。真实 Session 使用本机 Harness 和它当前配置的 Provider。
+需要 Node.js 22.13 或更新版本（包含 `npm` 和 `npx`）、Git。真实 Session 使用本机 Harness 和它当前配置的 Provider。
+
+在项目目录执行以下命令。`npx` 会在首次运行时下载项目固定的 pnpm 11.25.0，无需全局安装 pnpm。
 
 ```bash
-pnpm install
-pnpm dev
+node --version
+npx --yes pnpm@11.25.0 install --frozen-lockfile
+npx --yes pnpm@11.25.0 dev
 ```
 
-在浏览器打开 [本地工作台](http://127.0.0.1:4789)。数据默认保存在用户目录的 `.agent-workshop` 下。使用 `WORKSHOP_DATA` 和 `WORKSHOP_PORT` 可选择独立数据目录与端口。已有构建可以用 `pnpm start` 启动。
+在浏览器打开 [本地工作台](http://127.0.0.1:4789)。数据默认保存在用户目录的 `.agent-workshop` 下。使用 `WORKSHOP_DATA` 和 `WORKSHOP_PORT` 可选择独立数据目录与端口。已有构建可以用 `npx --yes pnpm@11.25.0 start` 启动。
 
 ### 独立 Session
 
@@ -27,13 +30,13 @@ pnpm dev
 ## 验收命令
 
 ```bash
-pnpm build
-pnpm test
-WORKSHOP_CHROME_CHANNEL=chrome pnpm test:e2e
-pnpm test:integration
-WORKSHOP_TEST_STEER=1 pnpm test:integration
-pnpm test:room
-WORKSHOP_TEST_WRITE=1 pnpm test:room
+npx --yes pnpm@11.25.0 build
+npx --yes pnpm@11.25.0 test
+WORKSHOP_CHROME_CHANNEL=chrome npx --yes pnpm@11.25.0 test:e2e
+npx --yes pnpm@11.25.0 test:integration
+WORKSHOP_TEST_STEER=1 npx --yes pnpm@11.25.0 test:integration
+npx --yes pnpm@11.25.0 test:room
+WORKSHOP_TEST_WRITE=1 npx --yes pnpm@11.25.0 test:room
 ```
 
 浏览器命令使用 Chrome。也可以安装 Playwright 自带的 Chromium 并省略 `WORKSHOP_CHROME_CHANNEL`。真实测试使用当前 Harness Provider，创建临时目录和实际原生测试 Session。
