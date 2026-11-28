@@ -1,18 +1,19 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { createInterface } from "node:readline";
+import { stopChild } from "./process.ts";
 import { z } from "zod";
 import type { Harness, NativeSession, TranscriptEntry } from "../../../../packages/contracts/src/index.ts";
 import { WorkshopError, type Adapter, type Emit, type ManagedSession, type RoomToolConfig } from "../adapter.ts";
 
 const threadSchema = z.object({
-  id: z.string(), cwd: z.string(), name: z.string().nullish(), preview: z.string().optional(),
+  id: z.string(), cwd: z.string(), name: z.string().nullish(), preview: z.string().nullish(),
   status: z.object({ type: z.string() }).optional(),
 });
 class TurnNotActive extends WorkshopError {
-  constructor() { super(409, "Codex has not confirmed this turn as active."); }
+  constructor() { super(409, "Codex 尚未确认当前任务处于执行中。"); }
 }
-const launchError = () => new WorkshopError(502, "Codex App Server is unavailable or rejected the request.");
+const launchError = () => new WorkshopError(502, "Codex App Server 不可用，或拒绝了请求。");
 const input = (text: string) => [{ type: "text", text }];
 type Handler = { method: string; resolve: (result: unknown) => void; reject: (error: Error) => void; timeout: NodeJS.Timeout };
 type Active = { emit: Emit; turnId?: string; early: RecordValue[]; timeout: NodeJS.Timeout };
@@ -20,6 +21,7 @@ type RecordValue = Record<string, unknown>;
 
 export class CodexAdapter implements Adapter {
   private child?: ChildProcess;
+  private stopping = false;
   private ready?: Promise<void>;
   private nextId = 0;
   private requests = new Map<number, Handler>();
@@ -63,8 +65,8 @@ export class CodexAdapter implements Adapter {
 
   private connect() {
     if (this.ready) return this.ready;
-    const child = spawn(this.binary, ["app-server", "--stdio"], {
-      cwd: this.cwd, env: this.env, stdio: ["pipe", "pipe", "ignore"], shell: false,
+    const child = spawn(this.binary, ["app-server"], {
+      cwd: this.cwd, env: this.env, stdio: ["pipe", "pipe", "ignore"], shell: false, windowsHide: true,
     });
     this.child = child;
     child.once("error", () => this.lost(child));
@@ -92,7 +94,7 @@ export class CodexAdapter implements Adapter {
     child.kill();
     for (const entry of this.requests.values()) { clearTimeout(entry.timeout); entry.reject(launchError()); }
     this.requests.clear();
-    for (const id of this.active.keys()) this.finish(id, "unknown", "Codex stream disconnected.");
+    for (const id of this.active.keys()) this.finish(id, this.stopping ? "interrupted" : "unknown", this.stopping ? undefined : "Codex 事件流已断开。");
   }
 
   private finish(id: string, state: "completed" | "interrupted" | "failed" | "unknown", text?: string) {
@@ -140,7 +142,7 @@ export class CodexAdapter implements Adapter {
     if (typeof turnId !== "string") return;
     if (!entry.turnId) {
       if (entry.early.length < 1024) entry.early.push(message);
-      else this.finish(id, "unknown", "Codex emitted too many events before acknowledging the turn.");
+      else this.finish(id, "unknown", "Codex 在确认任务前发出了过多事件。");
       return;
     }
     if (turnId !== entry.turnId) return;
@@ -150,18 +152,23 @@ export class CodexAdapter implements Adapter {
     } else if (message.method === "item/completed" && item?.type === "agentMessage" && typeof item.text === "string") {
       entry.emit({ kind: "text", text: item.text, mode: "final" }, String(item.id));
     } else if (message.method === "item/started" && ["commandExecution", "fileChange", "mcpToolCall"].includes(String(item?.type))) {
-      entry.emit({ kind: "tool", text: `Codex tool started (${item?.type})` }, String(item?.id));
+      entry.emit({ kind: "tool", text: `Codex 开始调用工具（${item?.type}）` }, String(item?.id));
     } else if (message.method === "turn/completed") {
       switch (turn?.status) {
         case "completed": case "interrupted": this.finish(id, turn.status); break;
-        case "failed": this.finish(id, "failed", "Codex reported a failed turn."); break;
-        default: this.finish(id, "unknown", "Unrecognized Codex turn status.");
+        case "failed": this.finish(id, "failed", "Codex 执行失败。"); break;
+        default: this.finish(id, "unknown", "无法识别 Codex 任务状态。");
       }
     }
   }
 
   private native(thread: z.infer<typeof threadSchema>): NativeSession {
     return { nativeId: thread.id, cwd: thread.cwd, title: thread.name || thread.preview?.slice(0, 120) || "Codex session" };
+  }
+
+  async probe() {
+    await this.connect();
+    z.object({ data: z.array(threadSchema) }).parse(await this.request("thread/list", { limit: 1 }));
   }
 
   async list() {
@@ -177,11 +184,11 @@ export class CodexAdapter implements Adapter {
     return sessions;
   }
 
-  async create({ cwd, title, roomTools, workspaceWrite }: { cwd: string; title: string; roomTools?: RoomToolConfig; workspaceWrite?: boolean }): Promise<NativeSession> {
-    if (roomTools) {
+  async create({ cwd, title, roomTools, workspaceWrite, roomMember }: { cwd: string; title: string; roomTools?: RoomToolConfig; workspaceWrite?: boolean; roomMember?: boolean }): Promise<NativeSession> {
+    if (roomTools || roomMember) {
       const child = new CodexAdapter(this.harness, this.binary, cwd, {
-        ...this.env, AGENT_WORKSHOP_ROOM_TOKEN: roomTools.token,
-      }, roomTools.url);
+        ...this.env, AGENT_WORKSHOP_ROOM_TOKEN: roomTools?.token,
+      }, roomTools?.url);
       try {
         const session = await child.create({ cwd, title, workspaceWrite });
         this.members.set(session.nativeId, child);
@@ -232,12 +239,12 @@ export class CodexAdapter implements Adapter {
     const child = this.members.get(session.nativeId);
     if (child) return child.resume(session);
     await this.connect();
-    if (this.active.has(session.nativeId)) throw new WorkshopError(409, "Codex still tracks an active turn.");
+    if (this.active.has(session.nativeId)) throw new WorkshopError(409, "Codex 仍在执行任务。");
     if (this.fresh.has(session.nativeId)) return;
     const result = z.object({ thread: threadSchema }).parse(await this.request("thread/resume", {
       threadId: session.nativeId, excludeTurns: true, sandbox: session.workspaceWrite ? "workspace-write" : "read-only", approvalPolicy: "on-request",
     }));
-    if (result.thread.status?.type === "active") throw new WorkshopError(409, "Codex reports an active thread.");
+    if (result.thread.status?.type === "active") throw new WorkshopError(409, "Codex 会话正在执行。");
     this.loaded.add(session.nativeId);
   }
 
@@ -247,7 +254,7 @@ export class CodexAdapter implements Adapter {
     await this.connect();
     const id = session.nativeId;
     if (!this.loaded.has(id)) await this.resume(session);
-    const active: Active = { emit, early: [], timeout: setTimeout(() => this.finish(id, "unknown", "Codex turn exceeded Workshop's wait limit."), 300_000) };
+    const active: Active = { emit, early: [], timeout: setTimeout(() => this.finish(id, "unknown", "等待 Codex 任务超时。"), 300_000) };
     this.active.set(id, active);
     try {
       const sandboxPolicy = session.workspaceWrite
@@ -260,7 +267,7 @@ export class CodexAdapter implements Adapter {
       for (const message of active.early) this.receive(message);
       active.early = [];
     } catch (error) {
-      this.finish(id, "unknown", "Codex did not confirm the turn.");
+      this.finish(id, "unknown", "Codex 未确认接收任务。");
       throw error;
     }
   }
@@ -269,7 +276,7 @@ export class CodexAdapter implements Adapter {
     const child = this.members.get(session.nativeId);
     if (child) return child.interrupt(session);
     const turnId = this.active.get(session.nativeId)?.turnId;
-    if (!turnId) throw new WorkshopError(409, "No owned Codex turn to interrupt.");
+    if (!turnId) throw new WorkshopError(409, "没有可中断的受管 Codex 任务。");
     for (let attempt = 0; ; attempt++) {
       if (this.active.get(session.nativeId)?.turnId !== turnId) return;
       try {
@@ -286,8 +293,17 @@ export class CodexAdapter implements Adapter {
     const child = this.members.get(session.nativeId);
     if (child) return child.steer(session, text);
     const turnId = this.active.get(session.nativeId)?.turnId;
-    if (!turnId) throw new WorkshopError(409, "No owned Codex turn to steer.");
+    if (!turnId) throw new WorkshopError(409, "没有可追加消息的受管 Codex 任务。");
     await this.request("turn/steer", { threadId: session.nativeId, expectedTurnId: turnId, input: input(text) });
+  }
+
+  async stop(session: NativeSession) {
+    const child = this.members.get(session.nativeId);
+    if (!child) return false;
+    child.stopping = true;
+    if (child.child) await stopChild(child.child);
+    this.members.delete(session.nativeId);
+    return true;
   }
 
   async close() {

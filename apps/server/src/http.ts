@@ -8,18 +8,17 @@ import { capabilities, messageSchema, titleSchema } from "../../../packages/cont
 import { MockAdapter, WorkshopError } from "./adapter.ts";
 import { SessionManager } from "./sessions.ts";
 import { discoverHarnesses } from "./native/discovery.ts";
-import { CodexAdapter } from "./native/codex.ts";
 import { loadExternalAdapters } from "./native/external.ts";
-import { OpenCodeV2Adapter } from "./native/opencode-v2.ts";
 import type { Harness } from "../../../packages/contracts/src/index.ts";
 import { RoomRuntime } from "./rooms.ts";
 import { registerRoomMcp } from "./room-mcp.ts";
 import { Store } from "./store.ts";
+import { browseWorkspace, workspacePath } from "./workspace.ts";
 
 const idSchema = z.object({ id: z.string().min(1).max(512) });
 const cursorSchema = z.coerce.number().int().min(0).max(Number.MAX_SAFE_INTEGER).default(0);
 
-export async function createServer(db: string, cwd: string) {
+export async function createServer(db: string, cwd: string, options: { scanNative?: boolean } = {}) {
   const server = Fastify({ bodyLimit: 128 * 1024, logger: false });
   const store = new Store(db);
   const mock = new MockAdapter();
@@ -27,34 +26,45 @@ export async function createServer(db: string, cwd: string) {
   const sessions = new SessionManager(store, new Map([mock, ...external].map(adapter => [adapter.harness.id, adapter])));
   const rooms = new RoomRuntime(store, sessions, db === ":memory:" ? undefined : path.join(path.dirname(db), "worktrees"));
   let inventory: Harness[] = [];
-  async function scan() {
-    const probes = await discoverHarnesses();
-    for (const { harness, path } of probes) {
-      if (!path || harness.status !== "available" || sessions.adapters.has(harness.id)) continue;
-      if (harness.id === "codex") sessions.adapters.set(harness.id, new CodexAdapter(harness, path, cwd));
-      if (harness.id === "opencode-v2") sessions.adapters.set(harness.id, new OpenCodeV2Adapter(harness, path, cwd));
-    }
-    inventory = probes.map(probe => probe.harness);
+  let scanning: Promise<Harness[]> | undefined;
+  function scan() {
+    if (!scanning) scanning = (async () => {
+      const probes = await discoverHarnesses(cwd, sessions.adapters);
+      for (const { harness, adapter } of probes) if (adapter) sessions.adapters.set(harness.id, adapter);
+      inventory = probes.map(probe => probe.harness);
+      return inventory;
+    })().finally(() => { scanning = undefined; });
+    return scanning;
   }
-  await scan();
+  if (options.scanNative !== false) await scan();
   await server.register(websocket, { options: { maxPayload: 4096 } });
+
+  const parseJson = server.getDefaultJsonParser("error", "error");
+  const utf8 = new TextDecoder("utf-8", { fatal: true });
+  server.removeContentTypeParser("application/json");
+  server.addContentTypeParser("application/json", { parseAs: "buffer" }, (request, body, done) => {
+    let text: string;
+    try { text = utf8.decode(body as Buffer); }
+    catch { done(new WorkshopError(400, "请求正文须使用 UTF-8 编码。")); return; }
+    parseJson(request, text, done);
+  });
 
   server.addHook("onRequest", async request => {
     const host = request.headers.host ?? "";
     const origin = request.headers.origin;
-    if (!/^127\.0\.0\.1(?::[0-9]+)?$/.test(host)) throw new WorkshopError(403, "Local host required.");
-    if (origin && origin !== `http://${host}`) throw new WorkshopError(403, "Invalid origin.");
+    if (!/^127\.0\.0\.1(?::[0-9]+)?$/.test(host)) throw new WorkshopError(403, "只能访问本地服务。");
+    if (origin && origin !== `http://${host}`) throw new WorkshopError(403, "请求来源无效。");
     if (request.url.startsWith("/api/") && !["GET", "HEAD"].includes(request.method) && request.headers["x-workshop"] !== "1") {
-      throw new WorkshopError(403, "Workshop request header required.");
+      throw new WorkshopError(403, "请求缺少工作台标识。");
     }
   });
 
   server.setErrorHandler((error, _request, reply) => {
     if (error instanceof WorkshopError) return reply.code(error.statusCode).send({ error: error.message });
-    if (error instanceof z.ZodError) return reply.code(400).send({ error: error.issues[0]?.message ?? "Invalid request." });
+    if (error instanceof z.ZodError) return reply.code(400).send({ error: "请检查输入内容。" });
     const code = (error as { statusCode?: number }).statusCode;
-    if (code && code >= 400 && code < 500) return reply.code(code).send({ error: "Invalid request." });
-    return reply.code(500).send({ error: "Workshop operation failed." });
+    if (code && code >= 400 && code < 500) return reply.code(code).send({ error: "请求无效。" });
+    return reply.code(500).send({ error: "工作台操作失败。" });
   });
 
   server.get("/api/state", async () => ({
@@ -85,7 +95,17 @@ export async function createServer(db: string, cwd: string) {
     return { ok: true };
   });
   registerRoomMcp(server, rooms);
-  server.post("/api/rooms", async request => rooms.create(z.object({ title: titleSchema }).parse(request.body).title));
+  const cwdSchema = z.string().min(1).max(4096);
+  server.post("/api/workspaces/browse", async request => browseWorkspace(z.object({ cwd: cwdSchema.optional() }).parse(request.body).cwd));
+  server.post("/api/workspaces/validate", async request => ({ cwd: await workspacePath(z.object({ cwd: cwdSchema }).parse(request.body).cwd) }));
+  server.post("/api/rooms", async request => {
+    const { title, cwd } = z.object({ title: titleSchema, cwd: cwdSchema }).parse(request.body);
+    return rooms.create(title, cwd);
+  });
+  server.post("/api/rooms/:id/workspace", async request => {
+    const { cwd } = z.object({ cwd: cwdSchema }).parse(request.body);
+    return rooms.setWorkspace(idSchema.parse(request.params).id, cwd);
+  });
   server.get("/api/rooms/:id/inbox", async request => rooms.inbox(idSchema.parse(request.params).id));
   server.post("/api/rooms/:id/attach", async request => {
     const { member } = z.object({ member: z.string().max(512) }).parse(request.body);
@@ -96,14 +116,15 @@ export async function createServer(db: string, cwd: string) {
     return rooms.detach(idSchema.parse(request.params).id, member);
   });
   server.post("/api/rooms/:id/provision", async request => {
-    const { harness, title, repository, workspaceWrite } = z.object({
-      harness: z.string().max(100), title: titleSchema, repository: z.string().max(4096).optional(), workspaceWrite: z.boolean().optional(),
+    const { harness, title, workspaceWrite } = z.object({
+      harness: z.string().max(100), title: titleSchema, workspaceWrite: z.boolean().optional(),
     }).parse(request.body);
-    return rooms.provision(idSchema.parse(request.params).id, harness, title, repository, `http://${request.headers.host}`, workspaceWrite);
+    return rooms.provision(idSchema.parse(request.params).id, harness, title, `http://${request.headers.host}`, workspaceWrite);
   });
   server.post("/api/rooms/:id/start", async request => {
     return rooms.start(idSchema.parse(request.params).id, z.object({ text: messageSchema }).parse(request.body).text);
   });
+  server.post("/api/rooms/:id/stop", async request => rooms.stop(idSchema.parse(request.params).id));
   server.post("/api/rooms/:id/review", async request => rooms.review(idSchema.parse(request.params).id));
   server.get("/api/rooms/:id/records", async request => rooms.records(idSchema.parse(request.params).id));
   server.post("/api/rooms/:id/records", async request => {
@@ -159,6 +180,7 @@ export async function createServer(db: string, cwd: string) {
 
   server.addHook("onClose", async () => {
     rooms.close();
+    await scanning?.catch(() => undefined);
     await Promise.allSettled([...sessions.adapters.values()].map(adapter => adapter.close()));
     store.close();
   });

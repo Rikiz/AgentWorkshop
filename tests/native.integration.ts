@@ -3,8 +3,6 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { CodexAdapter } from "../apps/server/src/native/codex.ts";
-import { OpenCodeV2Adapter } from "../apps/server/src/native/opencode-v2.ts";
 import { discoverHarnesses } from "../apps/server/src/native/discovery.ts";
 import { SessionManager } from "../apps/server/src/sessions.ts";
 import { Store } from "../apps/server/src/store.ts";
@@ -14,16 +12,14 @@ const probes = (await discoverHarnesses()).filter(({ harness }) => selection.len
   ? selection.includes(harness.id)
   : ["codex", "opencode-v2"].includes(harness.id));
 let failed = false;
-await Promise.all(probes.map(async ({ harness, path }) => {
-  if (!path || harness.status !== "available") {
+await Promise.all(probes.map(async ({ harness, adapter }) => {
+  if (!adapter || harness.status !== "available") {
     console.log(harness.id, "SKIP", harness.status);
     failed = true;
     return;
   }
   const cwd = await mkdtemp(join(tmpdir(), "agent-workshop-integration-"));
   const store = new Store(":memory:");
-  const Adapter = harness.id === "codex" ? CodexAdapter : OpenCodeV2Adapter;
-  const adapter = new Adapter(harness, path, cwd);
   const manager = new SessionManager(store, new Map([[harness.id, adapter]]));
   try {
     await adapter.list();

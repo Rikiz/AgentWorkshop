@@ -7,11 +7,12 @@ export type RoomToolConfig = { url: string; token: string };
 export interface Adapter {
   readonly harness: Harness;
   list(): Promise<NativeSession[]>;
-  create(input: { cwd: string; title: string; workspaceWrite?: boolean; roomTools?: RoomToolConfig }): Promise<NativeSession>;
+  create(input: { cwd: string; title: string; workspaceWrite?: boolean; roomTools?: RoomToolConfig; roomMember?: boolean }): Promise<NativeSession>;
   resume(session: ManagedSession): Promise<void>;
   history?(session: NativeSession): Promise<TranscriptEntry[]>;
   send(session: ManagedSession, text: string, emit: Emit): Promise<void>;
   interrupt(session: NativeSession): Promise<void>;
+  stop?(session: NativeSession): Promise<boolean>;
   steer?(session: NativeSession, text: string): Promise<void>;
   close(): Promise<void>;
 }
@@ -34,16 +35,16 @@ export class MockAdapter implements Adapter {
   async resume(session: NativeSession) { this.sessions.set(session.nativeId, session); }
   async send(session: NativeSession, text: string, emit: Emit) {
     const first = setTimeout(() => {
-      emit({ kind: "tool", text: "Mock tool executed" }, "tool");
-      emit({ kind: "text", text: "Mock response ", mode: "delta" }, "text");
-      emit({ kind: "text", text: "Mock response ", mode: "delta" }, "text");
+      emit({ kind: "tool", text: "已执行模拟工具" }, "tool");
+      emit({ kind: "text", text: "模拟回复", mode: "delta" }, "text");
+      emit({ kind: "text", text: "模拟回复", mode: "delta" }, "text");
       const timer = setTimeout(() => {
         this.active.delete(session.nativeId);
-        if (text === "/fail") emit({ kind: "turn", state: "failed", text: "Mock execution failed." });
-        else if (text === "/disconnect") emit({ kind: "turn", state: "unknown", text: "Mock transport disconnected." });
-        else if (text === "/timeout") emit({ kind: "turn", state: "unknown", text: "Mock turn timed out." });
+        if (text === "/fail") emit({ kind: "turn", state: "failed", text: "模拟执行失败。" });
+        else if (text === "/disconnect") emit({ kind: "turn", state: "unknown", text: "模拟连接已断开。" });
+        else if (text === "/timeout") emit({ kind: "turn", state: "unknown", text: "模拟任务超时。" });
         else {
-          emit({ kind: "text", text: "Mock response complete", mode: "final" }, "final");
+          emit({ kind: "text", text: "模拟回复完成", mode: "final" }, "final");
           emit({ kind: "turn", state: "completed" });
         }
       }, 120);

@@ -59,7 +59,7 @@ describe("mock session", () => {
 });
 
 it("blocks cross-origin and browser form writes", async () => {
-  const { server } = await createServer(":memory:", process.cwd());
+  const { server } = await createServer(":memory:", process.cwd(), { scanNative: false });
   try {
     expect((await server.inject({ url: "/api/state", headers: { host: "127.0.0.1" } })).statusCode).toBe(200);
     expect((await server.inject({ url: "/api/state", headers: { host: "127.0.0.1", origin: "https://example.org" } })).statusCode).toBe(403);
@@ -67,31 +67,39 @@ it("blocks cross-origin and browser form writes", async () => {
   } finally { await server.close(); }
 });
 
-it("blocks overlapping room directories, persists inbox entries and verifies a file", async () => {
+it("shares a workspace, preserves Unicode, and persists and verifies artifacts", async () => {
   const root = await mkdtemp(join(tmpdir(), "workshop-room-"));
-  const { server, sessions, rooms } = await createServer(join(root, "db"), root);
+  const { server, sessions, rooms, store } = await createServer(join(root, "db"), root, { scanNative: false });
   try {
-    const room = rooms.create("Review");
-    const one = await rooms.provision(room.id, "mock", "One", undefined, "http://127.0.0.1:4789");
-    const two = await rooms.provision(room.id, "mock", "Two", undefined, "http://127.0.0.1:4789");
-    const overlap = await sessions.create("mock", "Overlap", one.cwd);
-    expect(() => rooms.attach(room.id, overlap.id)).toThrow("non-overlapping");
+    const room = await rooms.create("Review", root);
+    const one = await rooms.provision(room.id, "mock", "One", "http://127.0.0.1:4789");
+    const two = await rooms.provision(room.id, "mock", "Two", "http://127.0.0.1:4789");
+    expect(one.cwd).toBe(two.cwd);
+    const same = await sessions.create("mock", "Same", one.cwd);
+    expect(rooms.attach(room.id, same.id).members).toContain(same.id);
+    rooms.detach(room.id, same.id);
+    const different = await sessions.create("mock", "Different", process.cwd());
+    expect(() => rooms.attach(room.id, different.id)).toThrow("协作室目录");
     const assignment = rooms.addRecord(room.id, "assignment", "Check locally", one.id);
     rooms.addRecord(room.id, "decision", "Require a written result.");
-    rooms.start(room.id, "Check the answer.");
-    const queued = rooms.message(room.id, one.id, two.id, "verified", "wake");
+    rooms.start(room.id, "请检查计算结果 ✅");
+    const queued = rooms.message(room.id, one.id, two.id, "验算得到十六 ✅", "wake");
+    expect(queued.text).toBe("验算得到十六 ✅");
     const held = rooms.message(room.id, two.id, one.id, "read later", "manual");
     expect(rooms.inbox(room.id).find(message => message.id === queued.id)?.status).toBe("pending");
-    expect(() => rooms.detach(room.id, one.id)).toThrow("frozen");
+    expect(() => rooms.detach(room.id, one.id)).toThrow("无法解除关联");
     await expect.poll(() => rooms.inbox(room.id).find(message => message.id === queued.id)?.status).toBe("accepted");
     expect(rooms.inbox(room.id).find(message => message.id === held.id)?.status).toBe("pending");
     await expect.poll(() => sessions.get(two.id).state).toBe("completed");
+    expect(store.events(0, room.id).some(event => event.source === "user" && event.text === "请检查计算结果 ✅")).toBe(true);
+    expect(store.events(0, room.id).some(event => event.source === one.id && event.kind === "text")).toBe(true);
+    expect(store.events(0, two.id).some(event => event.kind === "input" && event.text?.includes("验算得到十六 ✅"))).toBe(true);
     rooms.review(room.id);
     const { writeFile } = await import("node:fs/promises");
     await writeFile(join(one.cwd, "verification.txt"), "fixture verified");
-    await expect(rooms.finalize(room.id, "result", { member: one.id, path: "verification.txt", expected: "incorrect" })).rejects.toThrow("did not match");
-    await expect(rooms.finalize(room.id, "result", { member: one.id, path: "verification.txt", expected: "verified" })).rejects.toThrow("remaining assignments");
-    await expect(rooms.shareArtifact(room.id, one.id, "../../db", "Outside directory")).rejects.toThrow("member directory");
+    await expect(rooms.finalize(room.id, "result", { member: one.id, path: "verification.txt", expected: "incorrect" })).rejects.toThrow("预期内容");
+    await expect(rooms.finalize(room.id, "result", { member: one.id, path: "verification.txt", expected: "verified" })).rejects.toThrow("分工");
+    await expect(rooms.shareArtifact(room.id, one.id, "../../db", "Outside directory")).rejects.toThrow("成员目录");
     const artifact = await rooms.shareArtifact(room.id, one.id, "verification.txt", "Verification output");
     expect(artifact).toMatchObject({ kind: "artifact", sha256: expect.stringMatching(/^[a-f0-9]{64}$/) });
     rooms.closeAssignment(room.id, assignment.id);
@@ -101,4 +109,38 @@ it("blocks overlapping room directories, persists inbox entries and verifies a f
     await server.close();
     await rm(root, { force: true, recursive: true });
   }
+});
+
+it("stops member turns, cancels undelivered messages, and keeps other sessions running", async () => {
+  const { server, sessions, rooms } = await createServer(":memory:", process.cwd(), { scanNative: false });
+  try {
+    const room = await rooms.create("全体停止", process.cwd());
+    const origin = "http://127.0.0.1:4789";
+    const a = await rooms.provision(room.id, "mock", "甲", origin);
+    const b = await rooms.provision(room.id, "mock", "乙", origin);
+    const outside = await sessions.create("mock", "独立会话", process.cwd());
+    await sessions.send(outside.id, "继续执行");
+    rooms.start(room.id, "计算");
+    const held = rooms.message(room.id, a.id, b.id, "待投递", "manual");
+    const stopped = await rooms.stop(room.id);
+    expect(stopped.phase).toBe("stopped");
+    expect([a.id, b.id].map(id => sessions.get(id).state)).toEqual(["interrupted", "interrupted"]);
+    expect(rooms.inbox(room.id).find(message => message.id === held.id)?.status).toBe("cancelled");
+    expect(sessions.get(outside.id).state).toBe("running");
+  } finally { await server.close(); }
+});
+
+it("validates filesystem paths and rejects malformed UTF-8 input", async () => {
+  const { server } = await createServer(":memory:", process.cwd(), { scanNative: false });
+  const headers = { host: "127.0.0.1", "x-workshop": "1", "content-type": "application/json; charset=utf-8" };
+  try {
+    const invalid = await server.inject({ method: "POST", url: "/api/workspaces/validate", headers, payload: { cwd: "relative" } });
+    expect(invalid.statusCode).toBe(400);
+    const browsing = await server.inject({ method: "POST", url: "/api/workspaces/browse", headers, payload: { cwd: process.cwd() } });
+    expect(browsing.json().directories).toContainEqual(expect.objectContaining({ name: "apps" }));
+    const malformed = Buffer.concat([Buffer.from('{"title":"'), Buffer.from([0xc3, 0x28]), Buffer.from('"}')]);
+    const response = await server.inject({ method: "POST", url: "/api/rooms", headers, payload: malformed });
+    expect(response.statusCode).toBe(400);
+    expect(response.json().error).toContain("UTF-8");
+  } finally { await server.close(); }
 });

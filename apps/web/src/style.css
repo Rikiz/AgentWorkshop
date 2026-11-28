@@ -120,3 +120,21 @@ textarea{resize:vertical}
 .transcript-entry small{font-size:11px;color:var(--muted)}
 .transcript-entry p{white-space:pre-wrap;overflow-wrap:anywhere;margin:4px 0}
 @media(max-width:460px){.summary{flex-wrap:wrap}.summary button{margin-left:0}}
+.directory-field{display:grid;gap:8px;min-width:0}
+.directory-actions,.directory-browser header{display:flex;gap:8px;align-items:center}
+.directory-browser{border:1px solid var(--edge);border-radius:7px;padding:10px;display:grid;gap:7px;min-width:0;background:var(--panel)}
+.directory-browser header{padding:0;justify-content:space-between;border:0}
+.directory-location{font:12px ui-monospace,monospace;overflow-wrap:anywhere;color:var(--muted)}
+.directory-browser ul{padding:0;margin:0;list-style:none;max-height:150px;overflow:auto}
+.directory-browser li button{width:100%;justify-content:flex-start;white-space:normal;overflow-wrap:anywhere;text-align:left;border:0;background:transparent}
+.directory-browser svg{flex-shrink:0}
+.directory-valid{color:var(--green)}
+.directory-error{color:#852c28}
+.stop-room{color:#852c28;border-color:#dcaca2}
+.event .speaker-user,.event .speaker-agent,.event .speaker-room{padding:2px 5px;border-radius:4px;font-weight:650}
+.event .speaker-user{background:#dce6d9;color:#214c3a}
+.event .speaker-agent{background:#e4e8f0;color:#365175}
+.event .speaker-room{background:#ebe8da;color:#635b37}
+.member-name small{display:block;color:var(--muted);font-weight:400;font-size:11px}
+.return-room{margin-top:10px}
+.dialog{max-height:calc(100dvh - 28px);overflow:auto}

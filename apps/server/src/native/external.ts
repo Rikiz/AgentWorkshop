@@ -25,7 +25,7 @@ const packet = z.object({
   result: z.unknown().optional(), error: z.unknown().optional(), params: z.unknown().optional(),
 });
 const streamPacket = z.object({ streamId: z.string(), key: z.string().max(128).optional(), event });
-const offline = () => new WorkshopError(502, "External Adapter did not confirm the operation.");
+const offline = () => new WorkshopError(502, "外部适配器未确认此操作。");
 type Request = { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout };
 type Stream = { session: string; emit: Emit; timer: NodeJS.Timeout };
 
@@ -101,7 +101,7 @@ export class ExternalAdapter implements Adapter {
     const stream = this.streams.get(streamId);
     if (!stream) return;
     if (value.kind === "turn") this.end(streamId);
-    stream.emit(value.kind === "tool" ? { kind: "tool", text: "External adapter reported a tool event." } : value, key);
+    stream.emit(value.kind === "tool" ? { kind: "tool", text: "外部适配器报告了工具事件。" } : value, key);
   }
 
   private end(id: string) {
@@ -120,7 +120,7 @@ export class ExternalAdapter implements Adapter {
     child.kill();
     for (const request of this.requests.values()) { clearTimeout(request.timer); request.reject(offline()); }
     this.requests.clear();
-    for (const id of this.streams.keys()) this.end(id)?.emit({ kind: "turn", state: "unknown", text: "External Adapter disconnected." });
+    for (const id of this.streams.keys()) this.end(id)?.emit({ kind: "turn", state: "unknown", text: "外部适配器已断开。" });
   }
 
   private request(method: string, params?: object) {
@@ -144,7 +144,7 @@ export class ExternalAdapter implements Adapter {
   async create({ cwd, title }: { cwd: string; title: string }) {
     await this.connect();
     const result = nativeSession.parse(await this.request("session/create", { cwd, title }));
-    if (result.cwd !== cwd) throw new WorkshopError(409, "External adapter returned a different working directory.");
+    if (result.cwd !== cwd) throw new WorkshopError(409, "外部适配器返回了不同的工作目录。");
     return result;
   }
   async resume(session: NativeSession) {
@@ -156,14 +156,14 @@ export class ExternalAdapter implements Adapter {
     const streamId = randomUUID();
     this.streams.set(streamId, {
       session: session.nativeId, emit,
-      timer: setTimeout(() => this.end(streamId)?.emit({ kind: "turn", state: "unknown", text: "External Adapter turn timed out." }), 300_000),
+      timer: setTimeout(() => this.end(streamId)?.emit({ kind: "turn", state: "unknown", text: "等待外部适配器任务超时。" }), 300_000),
     });
     try { await this.request("turn/start", { nativeId: session.nativeId, streamId, text }); }
     catch (error) { this.end(streamId); throw error; }
   }
   async interrupt(session: NativeSession) {
     const active = [...this.streams.entries()].find(([, stream]) => stream.session === session.nativeId);
-    if (!active) throw new WorkshopError(409, "No owned external turn to interrupt.");
+    if (!active) throw new WorkshopError(409, "没有可中断的外部适配器任务。");
     await this.request("turn/interrupt", { nativeId: session.nativeId, streamId: active[0] });
   }
   async close() { if (this.child) this.disconnect(this.child); }

@@ -13,7 +13,6 @@ const root = await mkdtemp(join(tmpdir(), "workshop-real-room-"));
 const { server, store, sessions, rooms } = await createServer(join(root, "workshop.sqlite"), root);
 try {
   const url = await server.listen({ host: "127.0.0.1", port: 0 });
-  const room = rooms.create("Two-engine checksum review");
   let repository: string | undefined;
   if (writeEnabled) {
     repository = join(root, "repository");
@@ -24,20 +23,20 @@ try {
     await run("git", ["-C", repository, "-c", "user.name=Workshop", "-c", "user.email=workshop@example.invalid",
       "-c", "core.hooksPath=/dev/null", "commit", "-m", "fixture"]);
   }
-  const codex = await rooms.provision(room.id, "codex", "Codex reviewer", repository, url, writeEnabled);
-  const open = await rooms.provision(room.id, "opencode-v2", "OpenCode reviewer", repository, url);
-  if (!repository) {
-    await Promise.all([
-      writeFile(join(codex.cwd, "numbers.txt"), "3\n5\n8\n"),
-      writeFile(join(open.cwd, "numbers.txt"), "3\n5\n8\n"),
-    ]);
-  }
-  assert.notEqual(codex.cwd, open.cwd);
-  console.log("real room provision and isolation PASS");
+  const cwd = repository ?? root;
+  if (!repository) await writeFile(join(cwd, "numbers.txt"), "3\n5\n8\n");
+  const room = await rooms.create("Two-engine checksum review", cwd);
+  const codex = await rooms.provision(room.id, "codex", "Codex reviewer", url, writeEnabled);
+  const open = await rooms.provision(room.id, "opencode-v2", "OpenCode reviewer", url);
+  assert.equal(codex.roomTools, true, "Codex room tools");
+  assert.equal(open.roomTools, true, "OpenCode room tools");
+  if (writeEnabled) assert.notEqual(codex.cwd, open.cwd);
+  else assert.equal(codex.cwd, open.cwd);
+  console.log("real room workspace and MCP provisioning PASS");
   rooms.start(room.id, [
     "Independently compute the sum of 3, 5, and 8. Use the Workshop roster MCP tool to find the other member's exact ID.",
     "Use the Workshop send MCP tool to share your result with that member. Use the delivery mode wake.",
-    "The exact message is CHECKSUM=16. Send it only once. Then reply CHECKSUM=16.",
+    "The exact message is CHECKSUM=16，校验成功 ✅. Send it only once. Then reply CHECKSUM=16.",
     "If invoked again by a peer message, use the Workshop inbox tool and reply VERIFIED=16. Do not send additional messages then.",
     writeEnabled
       ? "Only Codex reviewer: before sending the message, create checksum.mjs in your own worktree. Export a pure function named checksum(values) that returns the sum using values.reduce. OpenCode reviewer must not edit files. Do not execute programs."
@@ -67,7 +66,7 @@ try {
   console.log("real room observed", summary, messages.map(message => ({ status: message.status, delivery: message.delivery })));
   assert.equal(messages.length, 2, "two peer messages");
   assert.deepEqual(new Set(messages.map(message => message.from)), new Set([codex.id, open.id]));
-  assert.ok(messages.every(message => message.status === "accepted" && message.text === "CHECKSUM=16"));
+  assert.ok(messages.every(message => message.status === "accepted" && message.text === "CHECKSUM=16，校验成功 ✅"));
   assert.ok(summary.every(item => item.state === "completed" && item.hasChecksum && item.hasVerification));
   rooms.review(room.id);
   const artifact = writeEnabled ? "checksum.mjs" : "numbers.txt";

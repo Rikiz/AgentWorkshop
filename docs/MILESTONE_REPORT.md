@@ -41,3 +41,10 @@
 - 主要模块为 apps/web、apps/server/src/http.ts 和 apps/server/src/main.ts。
 - Build、Vitest 和三条 Playwright 浏览器测试通过。浏览器测试覆盖创建、消息流、刷新后重放、断线后补齐、窄屏 Room 和独立成员。HTTP 测试拒绝跨来源和缺少写请求头的请求。
 - 通用交互审批、跨进程接管、进程重启后 Room MCP 恢复、Windows/Linux 验证未完成。后续产品工作优先补齐真实 Harness 和这些恢复路径。
+
+## Issue #1 更新
+
+- 基于实际接口探测选择 Codex App Server、OpenCode v1 或 v2，版本号仅用于显示和探测顺序。
+- 协作室统一配置本机目录。只读成员共享该目录，获准写入的成员使用独立 Git worktree。目录可在界面浏览和校验。
+- 中文界面区分用户、Agent 和协作室消息。成员会话可直接打开。停止协作室会取消待投递消息，并停止成员私有进程或中断对应会话。
+- macOS 上的真实 Codex 与 OpenCode v2 完成同目录协作、中文与 Emoji 双向投递。临时安装的 OpenCode v1 通过发现、协作工具、创建、查看历史、恢复和停止。Windows 原始问号案例待复现。

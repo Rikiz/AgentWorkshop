@@ -6,11 +6,12 @@ export type Harness = {
   id: string;
   name: string;
   version?: string;
+  reason?: string;
   status: "available" | "unsupported" | "missing" | "mock" | "registered";
   capabilities: readonly Capability[];
 };
 export type TurnState = "idle" | "running" | "completed" | "interrupted" | "failed" | "unknown";
-export type NativeSession = { nativeId: string; title: string; cwd: string };
+export type NativeSession = { nativeId: string; title: string; cwd: string; roomTools?: boolean };
 export type Session = NativeSession & {
   id: string;
   harness: string;
@@ -35,8 +36,8 @@ export type WorkshopEvent = EventDraft & { seq: number; at: string };
 export const titleSchema = z.string().trim().min(1).max(120);
 export const messageSchema = z.string().trim().min(1).max(24_000);
 export type Delivery = "manual" | "wake" | "steer";
-export type Room = { id: string; title: string; phase: "draft" | "active" | "review" | "complete"; task?: string; members: string[]; snapshot: string[]; remaining: number; result?: string };
-export type RoomMessage = { id: string; from: string; to: string; text: string; delivery: Delivery; status: "pending" | "sending" | "accepted" | "unknown" };
+export type Room = { id: string; title: string; cwd?: string; phase: "draft" | "active" | "stopping" | "stopped" | "review" | "complete"; task?: string; members: string[]; snapshot: string[]; remaining: number; result?: string };
+export type RoomMessage = { id: string; from: string; to: string; text: string; delivery: Delivery; status: "pending" | "sending" | "accepted" | "unknown" | "cancelled"; detail?: string };
 
 export type RoomRecord =
   | { id: string; at: string; kind: "assignment"; text: string; owner?: string; closed: boolean }

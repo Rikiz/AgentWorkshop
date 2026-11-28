@@ -39,7 +39,7 @@ export class Store {
       if (session.state === "running") {
         this.transaction(() => {
           this.saveSession({ ...session, state: "unknown" });
-          this.append({ scope: session.id, kind: "turn", state: "unknown", text: "Workshop restarted during a turn." });
+          this.append({ scope: session.id, kind: "turn", state: "unknown", text: "工作台在任务执行期间重启。" });
         });
       }
     }
