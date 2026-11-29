@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AdapterEvent, Harness, NativeSession, TranscriptEntry } from "../../../packages/contracts/src/index.ts";
 
 export type ManagedSession = NativeSession & { workspaceWrite?: boolean };
+export type StoredInput = { text: string; at: string };
 export type Emit = (event: AdapterEvent, sourceKey?: string) => void;
 export type RoomToolConfig = { url: string; token: string };
 export interface Adapter {
@@ -10,6 +11,7 @@ export interface Adapter {
   create(input: { cwd: string; title: string; workspaceWrite?: boolean; roomTools?: RoomToolConfig; roomMember?: boolean }): Promise<NativeSession>;
   resume(session: ManagedSession): Promise<void>;
   history?(session: NativeSession): Promise<TranscriptEntry[]>;
+  visibleTurnOutput?(session: NativeSession, input: StoredInput): Promise<string | undefined>;
   send(session: ManagedSession, text: string, emit: Emit): Promise<void>;
   interrupt(session: NativeSession): Promise<void>;
   stop?(session: NativeSession): Promise<boolean>;

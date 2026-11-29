@@ -1,10 +1,11 @@
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { ChevronUp, Folder, FolderOpen } from "lucide-react";
 import { api } from "./api.ts";
 
 type Listing = { cwd: string; parent?: string; directories: { name: string; path: string }[] };
 
-export function DirectoryField({ initial }: { initial: string }) {
+export function DirectoryField({ initial, error }: { initial: string; error?: string }) {
+  const errorId = useId();
   const [value, setValue] = useState(initial);
   const [listing, setListing] = useState<Listing>();
   const [visible, setVisible] = useState(false);
@@ -49,10 +50,11 @@ export function DirectoryField({ initial }: { initial: string }) {
 
   return <div className="directory-field">
     <label>工作目录
-      <input name="cwd" required value={value} placeholder="输入本机文件夹的绝对路径" onChange={event => {
+      <input name="cwd" required value={value} aria-invalid={!!error} aria-describedby={error ? errorId : undefined} placeholder="输入本机文件夹的绝对路径" onChange={event => {
         hide(); setValue(event.target.value); setFeedback(""); setValid(false);
       }} />
     </label>
+    {error && <small id={errorId} role="alert" className="directory-error">{error}</small>}
     <div className="directory-actions">
       <button type="button" disabled={busy} onClick={() => void browse(value)}><FolderOpen size={15}/> 浏览文件夹</button>
       <button type="button" disabled={busy || !value} onClick={() => void validate()}>验证路径</button>

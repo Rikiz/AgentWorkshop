@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { createInterface } from "node:readline";
+import { TurnWatchdog } from "./turn-watchdog.ts";
 import { stopChild } from "./process.ts";
 import { z } from "zod";
 import type { Harness, NativeSession, TranscriptEntry } from "../../../../packages/contracts/src/index.ts";
@@ -16,7 +17,7 @@ class TurnNotActive extends WorkshopError {
 const launchError = () => new WorkshopError(502, "Codex App Server 不可用，或拒绝了请求。");
 const input = (text: string) => [{ type: "text", text }];
 type Handler = { method: string; resolve: (result: unknown) => void; reject: (error: Error) => void; timeout: NodeJS.Timeout };
-type Active = { emit: Emit; turnId?: string; early: RecordValue[]; timeout: NodeJS.Timeout };
+type Active = { emit: Emit; turnId?: string; early: RecordValue[]; watchdog: TurnWatchdog };
 type RecordValue = Record<string, unknown>;
 
 export class CodexAdapter implements Adapter {
@@ -101,7 +102,7 @@ export class CodexAdapter implements Adapter {
     const entry = this.active.get(id);
     if (!entry) return;
     this.active.delete(id);
-    clearTimeout(entry.timeout);
+    entry.watchdog.close();
     entry.emit({ kind: "turn", state, text });
   }
 
@@ -146,6 +147,7 @@ export class CodexAdapter implements Adapter {
       return;
     }
     if (turnId !== entry.turnId) return;
+    entry.watchdog.touch();
     const item = params.item as RecordValue | undefined;
     if (message.method === "item/agentMessage/delta" && typeof params.delta === "string") {
       entry.emit({ kind: "text", text: params.delta, mode: "delta" });
@@ -202,7 +204,7 @@ export class CodexAdapter implements Adapter {
     const config = this.roomToolUrl ? {
       mcp_servers: { workshop: {
         url: this.roomToolUrl, bearer_token_env_var: "AGENT_WORKSHOP_ROOM_TOKEN",
-        enabled_tools: ["roster", "inbox", "send", "board"], default_tools_approval_mode: "approve",
+        enabled_tools: ["roster", "inbox", "send", "board", "acknowledge"], default_tools_approval_mode: "approve",
       } },
     } : undefined;
     const result = z.object({ thread: threadSchema }).parse(await this.request("thread/start", {
@@ -248,13 +250,34 @@ export class CodexAdapter implements Adapter {
     this.loaded.add(session.nativeId);
   }
 
+  private async reconcileTurn(id: string): Promise<"active" | "inactive" | "settled" | "unknown"> {
+    const entry = this.active.get(id);
+    if (!entry?.turnId) return "unknown";
+    const item = z.object({ type: z.string(), id: z.string(), text: z.string().optional() });
+    const turn = z.object({ id: z.string(), status: z.string(), items: z.array(item) });
+    const result = z.object({ thread: z.object({ status: z.object({ type: z.string() }).optional(), turns: z.array(turn) }) })
+      .parse(await this.request("thread/read", { threadId: id, includeTurns: true }));
+    if (this.active.get(id) !== entry) return "settled";
+    const nativeTurn = result.thread.turns.find(turn => turn.id === entry.turnId);
+    if (nativeTurn?.status === "completed" || nativeTurn?.status === "failed" || nativeTurn?.status === "interrupted") {
+      for (const message of nativeTurn.items) {
+        if (message.type === "agentMessage" && message.text) entry.emit({ kind: "text", mode: "final", text: message.text }, message.id);
+      }
+      this.finish(id, nativeTurn.status);
+      return "settled";
+    }
+    return result.thread.status?.type === "active" || nativeTurn?.status === "inProgress" ? "active" : "inactive";
+  }
+
   async send(session: ManagedSession, text: string, emit: Emit): Promise<void> {
     const child = this.members.get(session.nativeId);
     if (child) return child.send(session, text, emit);
     await this.connect();
     const id = session.nativeId;
     if (!this.loaded.has(id)) await this.resume(session);
-    const active: Active = { emit, early: [], timeout: setTimeout(() => this.finish(id, "unknown", "等待 Codex 任务超时。"), 300_000) };
+    const watchdog = new TurnWatchdog(() => this.reconcileTurn(id), () => this.interrupt(session),
+      text => this.finish(id, "unknown", text));
+    const active: Active = { emit, early: [], watchdog };
     this.active.set(id, active);
     try {
       const sandboxPolicy = session.workspaceWrite

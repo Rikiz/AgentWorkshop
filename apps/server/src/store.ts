@@ -39,7 +39,9 @@ export class Store {
       if (session.state === "running") {
         this.transaction(() => {
           this.saveSession({ ...session, state: "unknown" });
-          this.append({ scope: session.id, kind: "turn", state: "unknown", text: "工作台在任务执行期间重启。" });
+          const last = this.db.prepare("SELECT body FROM events WHERE scope=? AND json_extract(body,'$.kind')='turn' ORDER BY seq DESC LIMIT 1").get(session.id);
+          const deliveryId: string | undefined = last && JSON.parse(String(last.body)).deliveryId;
+          this.append({ scope: session.id, kind: "turn", state: "unknown", deliveryId, text: "工作台在任务执行期间重启。" });
         });
       }
     }
@@ -80,7 +82,11 @@ export class Store {
 
   append(draft: EventDraft) {
     const at = new Date().toISOString();
-    const body = { ...draft, text: draft.text === undefined ? undefined : safeText(draft.text).slice(0, 64_000) };
+    const body = {
+      ...draft,
+      text: draft.text === undefined ? undefined : safeText(draft.text).slice(0, 64_000),
+      conclusion: draft.conclusion && { ...draft.conclusion, text: safeText(draft.conclusion.text).slice(0, 64_000) },
+    };
     const result = this.db.prepare("INSERT INTO events(at,scope,key,body) VALUES(?,?,?,?) ON CONFLICT(scope,key) DO NOTHING")
       .run(at, draft.scope, draft.key ?? null, JSON.stringify(body));
     if (!result.changes) return;
@@ -95,6 +101,34 @@ export class Store {
       ? this.db.prepare("SELECT seq,at,body FROM events WHERE scope=? AND seq>? ORDER BY seq LIMIT 1000").all(scope, after)
       : this.db.prepare("SELECT seq,at,body FROM events WHERE seq>? ORDER BY seq LIMIT 1000").all(after);
     return rows.map(row => ({ ...JSON.parse(String(row.body)), seq: Number(row.seq), at: String(row.at) } as WorkshopEvent));
+  }
+
+  deliveryResult(scope: string, deliveryId: string) {
+    const events = this.db.prepare(`SELECT seq,body FROM events WHERE scope=? AND json_extract(body,'$.deliveryId')=?
+      AND (json_extract(body,'$.kind')='turn' OR json_extract(body,'$.mode')='final') ORDER BY seq DESC`).all(scope, deliveryId)
+      .map(row => JSON.parse(String(row.body)) as EventDraft);
+    return { end: events.find(event => event.kind === "turn"), text: events.find(event => event.kind === "text")?.text };
+  }
+
+  turnInput(scope: string, filter: { deliveryId: string } | { afterRoomTask: number }) {
+    const row = "deliveryId" in filter
+      ? this.db.prepare(`SELECT at,body FROM events WHERE scope=? AND json_extract(body,'$.kind')='input'
+          AND json_extract(body,'$.deliveryId')=? ORDER BY seq LIMIT 1`).get(scope, filter.deliveryId)
+      : this.db.prepare(`SELECT at,body FROM events WHERE scope=? AND json_extract(body,'$.kind')='input'
+          AND json_extract(body,'$.source')='room-task' AND seq>? ORDER BY seq LIMIT 1`).get(scope, filter.afterRoomTask);
+    if (!row) return;
+    const text = (JSON.parse(String(row.body)) as EventDraft).text;
+    return text ? { text, at: String(row.at) } : undefined;
+  }
+
+  lastCompletedRoomOutput(scope: string, startedAfter: number) {
+    const row = this.db.prepare(`SELECT body FROM events WHERE scope=? AND seq>? AND json_extract(body,'$.kind') IN ('input','text','turn')
+      ORDER BY seq DESC LIMIT 1500`).all(scope, startedAfter).map(value => JSON.parse(String(value.body)) as EventDraft);
+    const end = row.findIndex(event => event.kind === "turn");
+    if (end < 0 || row[end].state !== "completed") return;
+    const sequence = row.slice(end + 1);
+    const input = sequence.findIndex(event => event.kind === "input");
+    if (input >= 0 && sequence[input].source === "room-task") return sequence.slice(0, input).find(event => event.mode === "final")?.text;
   }
 
   private read<T>(table: "sessions" | "rooms", id?: string): T[] {
@@ -119,6 +153,11 @@ export class Store {
   inbox(room: string) {
     return this.db.prepare("SELECT body FROM inbox WHERE room=? ORDER BY rowid").all(room)
       .map(row => JSON.parse(String(row.body)) as RoomMessage);
+  }
+
+  message(room: string, id: string) {
+    const row = this.db.prepare("SELECT body FROM inbox WHERE room=? AND id=?").get(room, id);
+    return row ? JSON.parse(String(row.body)) as RoomMessage : undefined;
   }
 
   saveMessage(room: string, message: RoomMessage) {

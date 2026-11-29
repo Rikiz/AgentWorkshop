@@ -231,3 +231,58 @@ server.listen(port,"127.0.0.1",()=>console.log("opencode server listening on htt
     await mock.cleanup();
   }
 });
+
+it("recovers only the visible final associated with the OpenCode prompt after a textless SSE completion", async () => {
+  const mock = await fixture(`
+const http = require("node:http");
+let stream, selected;
+const stamp = Date.now();
+const emit = (type,data) => stream.write("data: "+JSON.stringify({type,data})+"\\n\\n");
+const session = {id:"fixture",title:"Fixture",location:{directory:process.cwd()}};
+const server=http.createServer(async (req,res)=>{
+  const path=req.url.split("?")[0];
+  const json = value => {res.setHeader("Content-Type","application/json");res.end(JSON.stringify(value));};
+  if(path==="/api/event"){stream=res;res.writeHead(200,{"Content-Type":"text/event-stream"});emit("server.connected",{});return;}
+  if(path==="/api/session/active")return json({data:{}});
+  if(path==="/api/session"||path==="/api/session/fixture")return json({data:session});
+  if(path==="/api/session/fixture/prompt"){
+    let raw="";for await(const block of req)raw+=block;
+    selected=JSON.parse(raw).text;
+    const id=selected==="可见"?"recent":"reasoning";
+    json({data:{id}});
+    emit("session.inbox.delivered",{sessionID:"fixture",inboxID:id});
+    emit("session.execution.succeeded",{sessionID:"fixture"});
+    return;
+  }
+  if(path==="/api/session/fixture/message"){
+    const history=selected==="可见"?[
+      {type:"assistant",finish:"stop",time:{completed:stamp},content:[{type:"reasoning",text:"private"},{type:"text",text:"正确的公开回复"}]},
+      {type:"user",id:"recent",time:{created:stamp},text:"可见"}
+    ]:[
+      {type:"assistant",finish:"stop",time:{completed:stamp},content:[{type:"reasoning",text:"private"}]},
+      {type:"user",id:"reasoning",time:{created:stamp},text:"仅推理"},
+      {type:"assistant",finish:"stop",time:{completed:stamp-1000},content:[{type:"text",text:"前一轮答案"}]},
+      {type:"user",id:"earlier",time:{created:stamp-1000},text:"可见"}
+    ];
+    return json({data:history,cursor:{}});
+  }
+  res.writeHead(404).end();
+});
+server.listen(0,"127.0.0.1",()=>console.log("server listening on http://127.0.0.1:"+server.address().port));
+`);
+  const adapter = new OpenCodeV2Adapter(harness("opencode-v2"), mock.file, mock.directory);
+  try {
+    const session = await adapter.create({ cwd: mock.directory, title: "Fixture" });
+    const events: AdapterEvent[] = [];
+    await adapter.send(session, "可见", event => events.push(event));
+    await expect.poll(() => events.map(event => event.kind)).toEqual(["text", "turn"]);
+    expect(events[0]).toEqual({ kind: "text", mode: "final", text: "正确的公开回复" });
+    events.length = 0;
+    await adapter.send(session, "仅推理", event => events.push(event));
+    await expect.poll(() => events.map(event => event.kind)).toEqual(["turn"]);
+    expect(events[0]).toMatchObject({ state: "completed", text: expect.stringContaining("没有可见") });
+  } finally {
+    await adapter.close();
+    await mock.cleanup();
+  }
+});

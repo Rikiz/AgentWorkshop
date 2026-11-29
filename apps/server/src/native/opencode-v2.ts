@@ -1,8 +1,9 @@
 import { setTimeout as wait } from "node:timers/promises";
 import { z } from "zod";
 import type { Harness, NativeSession, TranscriptEntry } from "../../../../packages/contracts/src/index.ts";
+import { TurnWatchdog } from "./turn-watchdog.ts";
 import { OpenCodeHost, OpenCodeRequestError } from "./opencode-host.ts";
-import { WorkshopError, type Adapter, type Emit, type RoomToolConfig } from "../adapter.ts";
+import { WorkshopError, type Adapter, type Emit, type RoomToolConfig, type StoredInput } from "../adapter.ts";
 
 const sessionSchema = z.object({ id: z.string(), title: z.string(), location: z.object({ directory: z.string() }) });
 const eventSchema = z.object({
@@ -11,7 +12,19 @@ const eventSchema = z.object({
   data: z.object({ sessionID: z.string().optional(), inboxID: z.string().optional(), delta: z.string().optional(), text: z.string().optional() }).optional(),
 });
 type NativeEvent = z.infer<typeof eventSchema>;
-type Active = { emit: Emit; timeout: NodeJS.Timeout; inboxId?: string; delivered: boolean; early: NativeEvent[] };
+type Active = { emit: Emit; watchdog: TurnWatchdog; inboxId?: string; delivered: boolean; early: NativeEvent[]; visible: boolean; resolving?: boolean };
+const publicPart = z.object({ type: z.string(), text: z.string().optional() });
+const publicMessage = publicPart.extend({
+  id: z.string().optional(),
+  content: z.array(publicPart).optional(),
+  finish: z.string().optional(),
+  time: z.object({ created: z.number().optional(), completed: z.number().optional() }).optional(),
+});
+type PublicMessage = z.infer<typeof publicMessage>;
+
+function assistantText(message: PublicMessage) {
+  return message.content?.filter(part => part.type === "text").map(part => part.text ?? "").join("\n").trim();
+}
 
 
 export class OpenCodeV2Adapter implements Adapter {
@@ -41,7 +54,8 @@ export class OpenCodeV2Adapter implements Adapter {
     const id = event.data?.sessionID;
     if (!id) return;
     const active = this.active.get(id);
-    if (!active) return;
+    if (!active || active.resolving) return;
+    active.watchdog.touch();
     if (!active.inboxId) {
       if (active.early.length < 512) active.early.push(event);
       else this.finish(id, "unknown", "收到 OpenCode 事件，但无法关联到本次投递。");
@@ -58,22 +72,79 @@ export class OpenCodeV2Adapter implements Adapter {
         if (event.data?.delta) active.emit({ kind: "text", text: event.data.delta, mode: "delta" }, event.id);
         break;
       case "session.text.ended":
-        if (event.data?.text) active.emit({ kind: "text", text: event.data.text, mode: "final" }, event.id);
+        if (event.data?.text?.trim()) {
+          active.visible = true;
+          active.emit({ kind: "text", text: event.data.text, mode: "final" }, event.id);
+        }
         break;
       case "session.tool.called":
         active.emit({ kind: "tool", text: "OpenCode 开始调用工具" }, event.id);
         break;
-      case "session.execution.succeeded": this.finish(id, "completed"); break;
+      case "session.execution.succeeded": void this.complete(id, active); break;
       case "session.execution.interrupted": this.finish(id, "interrupted"); break;
       case "session.execution.failed": this.finish(id, "failed", "OpenCode 执行失败。"); break;
     }
+  }
+
+  private async complete(id: string, active: Active) {
+    if (active.visible) { this.finish(id, "completed"); return; }
+    active.resolving = true;
+    active.watchdog.close();
+    let text: string | undefined;
+    try {
+      text = await this.findVisibleTurn(id, message => message.id === active.inboxId);
+    } catch {
+      if (this.active.get(id) === active) this.finish(id, "completed", "OpenCode 已结束，但暂时无法核对原生回复。");
+      return;
+    }
+    if (this.active.get(id) !== active) return;
+    if (text) active.emit({ kind: "text", mode: "final", text }, "native-output:" + active.inboxId);
+    this.finish(id, "completed", text ? undefined : "OpenCode 已结束，但本轮没有可见的助手回复。");
+  }
+
+  private async messages(id: string, cursor?: string) {
+    const query = cursor ? new URLSearchParams({ cursor, limit: "100" }) : new URLSearchParams({ order: "desc", limit: "100" });
+    const { data, cursor: cursors } = z.object({ data: z.array(z.unknown()), cursor: z.object({ next: z.string().nullish() }).optional() })
+      .parse(await this.host.json("/api/session/" + encodeURIComponent(id) + "/message?" + query));
+    const messages = data.flatMap(value => {
+      const parsed = publicMessage.safeParse(value);
+      return parsed.success ? [parsed.data] : [];
+    });
+    return { messages, next: cursors?.next ?? undefined };
+  }
+
+  private async findVisibleTurn(id: string, matches: (message: PublicMessage) => boolean) {
+    let cursor: string | undefined;
+    let terminal: PublicMessage | undefined;
+    for (let page = 0; page < 5; page++) {
+      const batch = await this.messages(id, cursor);
+      for (const message of batch.messages) {
+        if (message.type === "user") {
+          if (matches(message)) return terminal?.finish === "stop" ? assistantText(terminal) : undefined;
+          terminal = undefined;
+        } else if (message.type === "assistant" && message.time?.completed && !terminal) {
+          terminal = message;
+        }
+      }
+      cursor = batch.next;
+      if (!cursor) return;
+    }
+  }
+
+  async visibleTurnOutput(session: NativeSession, input: StoredInput): Promise<string | undefined> {
+    const child = this.members.get(session.nativeId);
+    if (child) return child.visibleTurnOutput(session, input);
+    await this.host.connect();
+    const started = Date.parse(input.at);
+    return this.findVisibleTurn(session.nativeId, message => message.text === input.text
+      && message.time?.created !== undefined && message.time.created >= started - 2000 && message.time.created < started + 300_000);
   }
 
   private finish(id: string, state: "completed" | "interrupted" | "failed" | "unknown", text?: string) {
     const active = this.active.get(id);
     if (!active) return;
     this.active.delete(id);
-    clearTimeout(active.timeout);
+    active.watchdog.close();
     active.emit({ kind: "turn", state, text });
   }
 
@@ -141,30 +212,28 @@ export class OpenCodeV2Adapter implements Adapter {
     const child = this.members.get(session.nativeId);
     if (child) return child.history(session);
     await this.host.connect();
-    const part = z.object({ type: z.string(), text: z.string().optional() });
-    const message = part.extend({ content: z.array(part).optional() });
-    const { data } = z.object({ data: z.array(z.unknown()) })
-      .parse(await this.host.json(this.path(session) + "/message?order=desc&limit=100"));
+    const { messages } = await this.messages(session.nativeId);
     const result: TranscriptEntry[] = [];
-    for (const value of data.reverse()) {
-      const parsed = message.safeParse(value);
-      if (!parsed.success) continue;
-      const entry = parsed.data;
+    for (const entry of messages.reverse()) {
       if (entry.type === "user" && entry.text) result.push({ role: "user", text: entry.text });
       if (entry.type === "assistant") {
-        const text = entry.content?.filter(part => part.type === "text").map(part => part.text ?? "").join("\n");
+        const text = assistantText(entry);
         if (text) result.push({ role: "assistant", text });
       }
     }
     return result;
   }
 
+  private async isActive(id: string) {
+    const current = z.object({ data: z.record(z.string(), z.unknown()) }).parse(await this.host.json("/api/session/active"));
+    return Object.hasOwn(current.data, id);
+  }
+
   async resume(session: NativeSession): Promise<void> {
     const child = this.members.get(session.nativeId);
     if (child) return child.resume(session);
     await this.host.connect();
-    const current = z.object({ data: z.record(z.string(), z.unknown()) }).parse(await this.host.json("/api/session/active"));
-    if (Object.hasOwn(current.data, session.nativeId)) throw new WorkshopError(409, "OpenCode 会话正在执行。");
+    if (await this.isActive(session.nativeId)) throw new WorkshopError(409, "OpenCode 会话正在执行。");
     z.object({ data: sessionSchema }).parse(await this.host.json(this.path(session)));
   }
 
@@ -173,7 +242,9 @@ export class OpenCodeV2Adapter implements Adapter {
     if (child) return child.send(session, text, emit);
     await this.resume(session);
     const id = session.nativeId;
-    const active: Active = { emit, delivered: false, early: [], timeout: setTimeout(() => this.finish(id, "unknown", "等待 OpenCode 任务超时。"), 300_000) };
+    const watchdog = new TurnWatchdog(async () => await this.isActive(id) ? "active" : "inactive", () => this.interrupt(session),
+      text => this.finish(id, "unknown", text));
+    const active: Active = { emit, delivered: false, early: [], visible: false, watchdog };
     this.active.set(id, active);
     try {
       const result = z.object({ data: z.object({ id: z.string() }) })

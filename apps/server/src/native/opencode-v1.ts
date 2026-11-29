@@ -1,12 +1,13 @@
 import { z } from "zod";
 import type { Harness, NativeSession, TranscriptEntry } from "../../../../packages/contracts/src/index.ts";
 import { WorkshopError, type Adapter, type Emit, type RoomToolConfig } from "../adapter.ts";
+import { TurnWatchdog } from "./turn-watchdog.ts";
 import { OpenCodeHost, OpenCodeRequestError } from "./opencode-host.ts";
 
 const sessionSchema = z.object({ id: z.string(), title: z.string(), directory: z.string() });
 const part = z.object({ type: z.string(), text: z.string().optional() });
 const eventSchema = z.object({ type: z.string(), properties: z.record(z.string(), z.unknown()).optional() });
-type Active = { emit: Emit; timeout: NodeJS.Timeout; textParts: Set<string> };
+type Active = { emit: Emit; watchdog: TurnWatchdog; textParts: Set<string> };
 
 export class OpenCodeV1Adapter implements Adapter {
   private host: OpenCodeHost;
@@ -30,6 +31,7 @@ export class OpenCodeV1Adapter implements Adapter {
     if (typeof id !== "string") return false;
     const active = this.active.get(id);
     if (!active) return false;
+    active.watchdog.touch();
     if (type === "message.part.updated" && updated?.type === "text" && typeof updated.id === "string") {
       active.textParts.add(updated.id);
       if (typeof updated.text === "string" && updated.time?.end) active.emit({ kind: "text", text: updated.text, mode: "final" }, updated.id);
@@ -41,12 +43,12 @@ export class OpenCodeV1Adapter implements Adapter {
     return false;
   }
 
-  private finish(id: string, state: "completed" | "failed" | "interrupted" | "unknown") {
+  private finish(id: string, state: "completed" | "failed" | "interrupted" | "unknown", text?: string) {
     const active = this.active.get(id);
     if (!active) return;
     this.active.delete(id);
-    clearTimeout(active.timeout);
-    active.emit({ kind: "turn", state });
+    active.watchdog.close();
+    active.emit({ kind: "turn", state, text });
   }
 
   private native(value: z.infer<typeof sessionSchema>) {
@@ -107,13 +109,17 @@ export class OpenCodeV1Adapter implements Adapter {
     });
   }
 
+  private async isActive(session: NativeSession) {
+    const status = z.record(z.string(), z.object({ type: z.string() })).parse(await this.host.json("/session/status?" + new URLSearchParams({ directory: session.cwd })));
+    return !!status[session.nativeId] && status[session.nativeId].type !== "idle";
+  }
+
   async resume(session: NativeSession): Promise<void> {
     const child = this.members.get(session.nativeId);
     if (child) return child.resume(session);
     await this.host.connect();
     if (this.active.has(session.nativeId)) throw new WorkshopError(409, "OpenCode 会话正在执行。");
-    const status = z.record(z.string(), z.object({ type: z.string() })).parse(await this.host.json("/session/status?" + new URLSearchParams({ directory: session.cwd })));
-    if (status[session.nativeId] && status[session.nativeId].type !== "idle") throw new WorkshopError(409, "OpenCode 会话正在执行。");
+    if (await this.isActive(session)) throw new WorkshopError(409, "OpenCode 会话正在执行。");
     sessionSchema.parse(await this.host.json(this.path(session)));
   }
 
@@ -122,7 +128,9 @@ export class OpenCodeV1Adapter implements Adapter {
     if (child) return child.send(session, text, emit);
     await this.resume(session);
     const id = session.nativeId;
-    this.active.set(id, { emit, textParts: new Set(), timeout: setTimeout(() => this.finish(id, "unknown"), 300_000) });
+    const watchdog = new TurnWatchdog(async () => await this.isActive(session) ? "active" : "inactive", () => this.interrupt(session),
+      text => this.finish(id, "unknown", text));
+    this.active.set(id, { emit, textParts: new Set(), watchdog });
     try {
       await this.host.json(this.path(session, "/prompt_async"), { parts: [{ type: "text", text }] });
     } catch (error) {

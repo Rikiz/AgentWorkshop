@@ -25,19 +25,35 @@ export type AdapterEvent =
   | { kind: "turn"; state: Exclude<TurnState, "idle" | "running">; text?: string };
 export type EventDraft = {
   scope: string;
-  kind: "input" | "text" | "tool" | "turn" | "room" | "message" | "task";
+  kind: "input" | "text" | "tool" | "turn" | "room" | "message" | "task" | "conclusion";
   text?: string;
   state?: TurnState;
   source?: string;
   mode?: "delta" | "final";
   key?: string;
+  deliveryId?: string;
+  conclusion?: { state: "draft" | "final"; text: string };
 };
 export type WorkshopEvent = EventDraft & { seq: number; at: string };
 export const titleSchema = z.string().trim().min(1).max(120);
 export const messageSchema = z.string().trim().min(1).max(24_000);
 export type Delivery = "manual" | "wake" | "steer";
-export type Room = { id: string; title: string; cwd?: string; phase: "draft" | "active" | "stopping" | "stopped" | "review" | "complete"; task?: string; members: string[]; snapshot: string[]; remaining: number; result?: string };
-export type RoomMessage = { id: string; from: string; to: string; text: string; delivery: Delivery; status: "pending" | "sending" | "accepted" | "unknown" | "cancelled"; detail?: string };
+export type RoomCheckpoint = "findings" | "peer-review" | "revision" | "summary";
+export type RoomTaskMode = "analysis" | "code" | "manual";
+export type RoomWorkflow = {
+  mode: Exclude<RoomTaskMode, "manual">;
+  stage: RoomCheckpoint;
+  lead: string;
+  jobs: string[];
+  revised: boolean;
+  findings: Record<string, string>;
+  reviews: Record<string, string>;
+  blocked?: string;
+  draft?: string;
+};
+export type Room = { id: string; title: string; cwd?: string; phase: "draft" | "active" | "stopping" | "stopped" | "review" | "complete"; task?: string; members: string[]; snapshot: string[]; preferredLead?: string; remaining: number; result?: string; workflow?: RoomWorkflow; stopFailures?: string[] };
+export type RoomReadiness = { start: string[]; review: string[]; openAssignments: Pick<Extract<RoomRecord, { kind: "assignment" }>, "id" | "text" | "owner">[] };
+export type RoomMessage = { id: string; from: string; to: string; text: string; delivery: Delivery; status: "pending" | "sending" | "accepted" | "unknown" | "cancelled"; detail?: string; readAt?: string; acknowledgedAt?: string; checkpoint?: RoomCheckpoint };
 
 export type RoomRecord =
   | { id: string; at: string; kind: "assignment"; text: string; owner?: string; closed: boolean }

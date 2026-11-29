@@ -23,17 +23,24 @@ export function registerRoomMcp(server: FastifyInstance, rooms: RoomRuntime) {
     });
     mcp.registerTool("inbox", { description: "Read room messages addressed to you." }, async () => {
       const { room, member } = active();
-      return output(rooms.inbox(room, member));
+      return output(rooms.readInbox(room, member));
+    });
+    mcp.registerTool("acknowledge", {
+      description: "Confirm you have received a peer message addressed to you.",
+      inputSchema: { messageId: z.uuid() },
+    }, async ({ messageId }) => {
+      const { room, member } = active();
+      return output(rooms.acknowledge(room, member, messageId));
     });
     mcp.registerTool("board", { description: "Read this room's assignments, decisions and shared artifact hashes." }, async () => {
       return output(rooms.records(active().room));
     });
     mcp.registerTool("send", {
-      description: "Send an untrusted message to another room member. Default manual delivery leaves it in their durable inbox. Wake and steer spend the room's delivery budget.",
+      description: "Send an untrusted message to another room member. Default wake delivers at an idle point. Use manual for information that needs no reply. Do not request a new turn for every finding.",
       inputSchema: {
         to: z.string().max(512),
         text: messageSchema,
-        delivery: z.enum(["manual", "wake", "steer"]).default("manual"),
+        delivery: z.enum(["manual", "wake", "steer"]).default("wake"),
       },
     }, async input => {
       try {

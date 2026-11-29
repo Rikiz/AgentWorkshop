@@ -41,7 +41,7 @@ try {
     writeEnabled
       ? "Only Codex reviewer: before sending the message, create checksum.mjs in your own worktree. Export a pure function named checksum(values) that returns the sum using values.reduce. OpenCode reviewer must not edit files. Do not execute programs."
       : "Do not edit files or invoke the shell.",
-  ].join(" "));
+  ].join(" "), "manual");
   const until = Date.now() + 270_000;
   let quiescentSince = 0;
   while (Date.now() < until) {

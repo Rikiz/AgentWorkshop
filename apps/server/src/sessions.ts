@@ -3,7 +3,7 @@ import { relative } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { workspacePath } from "./workspace.ts";
 import type { Session, NativeSession } from "../../../packages/contracts/src/index.ts";
-import { type Adapter, type RoomToolConfig, WorkshopError } from "./adapter.ts";
+import { type Adapter, type RoomToolConfig, type StoredInput, WorkshopError } from "./adapter.ts";
 import { safeText, Store } from "./store.ts";
 
 export class SessionManager {
@@ -66,6 +66,13 @@ export class SessionManager {
     return (await adapter.history(session)).map(entry => ({ ...entry, text: safeText(entry.text).slice(0, 24_000) }));
   }
 
+  async visibleTurnOutput(id: string, input: StoredInput) {
+    const session = this.get(id);
+    const adapter = this.adapter(session.harness);
+    const text = await adapter.visibleTurnOutput?.(session, input);
+    return text ? safeText(text).slice(0, 64_000) : undefined;
+  }
+
   async resume(id: string) {
     return this.exclusive(id, async (session, adapter) => {
       if (session.state === "running") throw new WorkshopError(409, "该会话正在执行。");
@@ -77,14 +84,14 @@ export class SessionManager {
     });
   }
 
-  async send(id: string, text: string, source = "user") {
+  async send(id: string, text: string, source = "user", deliveryId?: string, readOnly = false) {
     return this.exclusive(id, async (session, adapter) => {
       if (["running", "unknown"].includes(session.state)) throw new WorkshopError(409, "请先处理当前任务，再发送消息。");
       const turn = randomUUID();
       this.store.transaction(() => {
         this.store.saveSession({ ...session, state: "running" });
-        this.store.append({ scope: id, kind: "input", text, source });
-        this.store.append({ scope: id, kind: "turn", state: "running" });
+        this.store.append({ scope: id, kind: "input", text, source, deliveryId });
+        this.store.append({ scope: id, kind: "turn", state: "running", deliveryId });
       });
       let terminal = false;
       let fragment = "";
@@ -101,7 +108,7 @@ export class SessionManager {
           if (bearer?.index !== undefined) end = bearer.index;
         }
         if (end) {
-          this.store.append({ scope: id, kind: "text", source: id, mode: "delta", text: fragment.slice(0, end) });
+          this.store.append({ scope: id, kind: "text", source: id, mode: "delta", deliveryId, text: fragment.slice(0, end) });
           fragment = fragment.slice(end);
         }
         if (fragment.length > 64_000) {
@@ -110,7 +117,7 @@ export class SessionManager {
         }
       };
       try {
-        await adapter.send(session, text, (event, key) => {
+        await adapter.send(readOnly ? { ...session, workspaceWrite: false } : session, text, (event, key) => {
           if (terminal) return;
           if (event.kind === "text" && event.mode === "delta") {
             if (key && deltaKeys.has(key)) return;
@@ -123,7 +130,7 @@ export class SessionManager {
           }
           flush(true);
           elided = false;
-          const draft = { ...event, source: event.kind === "text" || event.kind === "tool" ? id : undefined, scope: id, key: key ? `${turn}:${key}` : undefined };
+          const draft = { ...event, deliveryId, source: event.kind === "text" || event.kind === "tool" ? id : undefined, scope: id, key: key ? `${turn}:${key}` : undefined };
           if (event.kind === "turn") {
             terminal = true;
             this.store.transaction(() => {
@@ -137,7 +144,7 @@ export class SessionManager {
           terminal = true;
           this.store.transaction(() => {
             this.store.saveSession({ ...session, state: "unknown" });
-            this.store.append({ scope: id, kind: "turn", state: "unknown", text: "Agent 未确认接收。" });
+            this.store.append({ scope: id, kind: "turn", state: "unknown", deliveryId, text: "Agent 未确认接收。" });
           });
         }
         throw error;

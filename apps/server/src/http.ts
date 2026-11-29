@@ -67,10 +67,14 @@ export async function createServer(db: string, cwd: string, options: { scanNativ
     return reply.code(500).send({ error: "工作台操作失败。" });
   });
 
-  server.get("/api/state", async () => ({
-    cwd, sessions: store.sessions(), rooms: store.rooms(),
-    harnesses: [...inventory, ...external.map(adapter => adapter.harness), mock.harness], capabilities,
-  }));
+  server.get("/api/state", async () => {
+    const allRooms = store.rooms();
+    return {
+      cwd, sessions: store.sessions(), rooms: allRooms,
+      roomReadiness: Object.fromEntries(allRooms.map(room => [room.id, rooms.readiness(room)])),
+      harnesses: [...inventory, ...external.map(adapter => adapter.harness), mock.harness], capabilities,
+    };
+  });
   server.post("/api/harnesses/scan", async () => { await scan(); return inventory; });
   server.post("/api/harnesses/:id/discover", async request => sessions.discover(idSchema.parse(request.params).id));
   server.post("/api/sessions", async request => {
@@ -115,6 +119,10 @@ export async function createServer(db: string, cwd: string, options: { scanNativ
     const { member } = z.object({ member: z.string().max(512) }).parse(request.body);
     return rooms.detach(idSchema.parse(request.params).id, member);
   });
+  server.post("/api/rooms/:id/lead", async request => {
+    const { member } = z.object({ member: z.string().min(1).max(512).nullable() }).parse(request.body);
+    return rooms.setLead(idSchema.parse(request.params).id, member ?? undefined);
+  });
   server.post("/api/rooms/:id/provision", async request => {
     const { harness, title, workspaceWrite } = z.object({
       harness: z.string().max(100), title: titleSchema, workspaceWrite: z.boolean().optional(),
@@ -122,9 +130,17 @@ export async function createServer(db: string, cwd: string, options: { scanNativ
     return rooms.provision(idSchema.parse(request.params).id, harness, title, `http://${request.headers.host}`, workspaceWrite);
   });
   server.post("/api/rooms/:id/start", async request => {
-    return rooms.start(idSchema.parse(request.params).id, z.object({ text: messageSchema }).parse(request.body).text);
+    const { text, mode } = z.object({ text: messageSchema, mode: z.enum(["analysis", "code", "manual"]).default("analysis") }).parse(request.body);
+    return rooms.start(idSchema.parse(request.params).id, text, mode);
   });
-  server.post("/api/rooms/:id/stop", async request => rooms.stop(idSchema.parse(request.params).id));
+  server.post("/api/rooms/:id/recover", async request => {
+    const { mode } = z.object({ mode: z.enum(["analysis", "code"]).optional() }).parse(request.body ?? {});
+    return rooms.recover(idSchema.parse(request.params).id, mode);
+  });
+  server.post("/api/rooms/:id/stop", async request => {
+    const { member } = z.object({ member: z.string().max(512).optional() }).parse(request.body ?? {});
+    return rooms.stop(idSchema.parse(request.params).id, member);
+  });
   server.post("/api/rooms/:id/review", async request => rooms.review(idSchema.parse(request.params).id));
   server.get("/api/rooms/:id/records", async request => rooms.records(idSchema.parse(request.params).id));
   server.post("/api/rooms/:id/records", async request => {
@@ -144,7 +160,7 @@ export async function createServer(db: string, cwd: string, options: { scanNativ
   });
   server.post("/api/rooms/:id/finalize", async request => {
     const { result, check } = z.object({
-      result: messageSchema, check: z.object({ member: z.string().max(512), path: z.string().min(1).max(4096), expected: z.string().min(1).max(4000) }),
+      result: messageSchema, check: z.object({ member: z.string().max(512), path: z.string().min(1).max(4096), expected: z.string().min(1).max(4000), sha256: z.string().regex(/^[0-9a-f]{64}$/).optional() }),
     }).parse(request.body);
     return rooms.finalize(idSchema.parse(request.params).id, result, check);
   });
