@@ -16,6 +16,16 @@ class TurnNotActive extends WorkshopError {
 }
 const launchError = () => new WorkshopError(502, "Codex App Server 不可用，或拒绝了请求。");
 const input = (text: string) => [{ type: "text", text }];
+const turnError = z.object({ message: z.string() });
+
+function failureText(error: unknown) {
+  const parsed = turnError.safeParse(error);
+  if (parsed.success && /\b(?:model_not_found|model_not_in_accessible_catalog)\b|\bmodel is not supported\b/i.test(parsed.data.message)) {
+    return "当前 Codex 接口拒绝了所选模型。请检查工作台使用的 Codex CLI 和模型设置，然后重试。";
+  }
+  return "Codex 执行失败。";
+}
+
 type Handler = { method: string; resolve: (result: unknown) => void; reject: (error: Error) => void; timeout: NodeJS.Timeout };
 type Active = { emit: Emit; turnId?: string; early: RecordValue[]; watchdog: TurnWatchdog };
 type RecordValue = Record<string, unknown>;
@@ -158,7 +168,7 @@ export class CodexAdapter implements Adapter {
     } else if (message.method === "turn/completed") {
       switch (turn?.status) {
         case "completed": case "interrupted": this.finish(id, turn.status); break;
-        case "failed": this.finish(id, "failed", "Codex 执行失败。"); break;
+        case "failed": this.finish(id, "failed", failureText(turn.error)); break;
         default: this.finish(id, "unknown", "无法识别 Codex 任务状态。");
       }
     }
@@ -254,7 +264,7 @@ export class CodexAdapter implements Adapter {
     const entry = this.active.get(id);
     if (!entry?.turnId) return "unknown";
     const item = z.object({ type: z.string(), id: z.string(), text: z.string().optional() });
-    const turn = z.object({ id: z.string(), status: z.string(), items: z.array(item) });
+    const turn = z.object({ id: z.string(), status: z.string(), items: z.array(item), error: z.unknown().optional() });
     const result = z.object({ thread: z.object({ status: z.object({ type: z.string() }).optional(), turns: z.array(turn) }) })
       .parse(await this.request("thread/read", { threadId: id, includeTurns: true }));
     if (this.active.get(id) !== entry) return "settled";
@@ -263,7 +273,7 @@ export class CodexAdapter implements Adapter {
       for (const message of nativeTurn.items) {
         if (message.type === "agentMessage" && message.text) entry.emit({ kind: "text", mode: "final", text: message.text }, message.id);
       }
-      this.finish(id, nativeTurn.status);
+      this.finish(id, nativeTurn.status, nativeTurn.status === "failed" ? failureText(nativeTurn.error) : undefined);
       return "settled";
     }
     return result.thread.status?.type === "active" || nativeTurn?.status === "inProgress" ? "active" : "inactive";
@@ -284,7 +294,10 @@ export class CodexAdapter implements Adapter {
         ? { type: "workspaceWrite", writableRoots: [session.cwd], networkAccess: false, excludeSlashTmp: true, excludeTmpdirEnvVar: true }
         : { type: "readOnly" };
       const result = z.object({ turn: z.object({ id: z.string() }) })
-        .parse(await this.request("turn/start", { threadId: id, input: input(text), sandboxPolicy, approvalPolicy: "on-request" }));
+        .parse(await this.request("turn/start", {
+          threadId: id, input: input(text), sandboxPolicy, approvalPolicy: "on-request",
+          model: this.env.WORKSHOP_CODEX_MODEL?.trim() || undefined,
+        }));
       active.turnId = result.turn.id;
       this.fresh.delete(id);
       for (const message of active.early) this.receive(message);

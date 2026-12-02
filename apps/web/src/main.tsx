@@ -225,7 +225,7 @@ function RoomPanel({ room, readiness, cwd, sessions, available, assignedSessions
             <option value="analysis">分析与汇总</option><option value="code">代码任务与产物验证</option>
           </select>
         </label>}
-        <button disabled={pending} onClick={() => void perform(async () => {
+        <button id="room-recover" disabled={pending} onClick={() => void perform(async () => {
           await api(base + "/recover", !room.workflow || room.workflow.stage === "findings" ? { mode: recoveryMode } : {});
         })}>{room.workflow ? "恢复当前检查点" : "继续协作并汇总"}</button>
       </>}
@@ -559,12 +559,15 @@ function App() {
           <div><strong>当前任务</strong><span>{room.task ?? "等待提交任务"}</span></div>
           <div><strong>下一步</strong>{room.phase === "complete" && hasConclusion
             ? <button className="inline-link" onClick={showConclusion}>查看统一结论</button>
+            : room.phase === "active" && (room.workflow?.blocked || unknownLegacyMembers.length > 0)
+            ? <button className="inline-link" onClick={() => {
+              setRoomTab("details"); setFocusTarget("room-recover");
+            }}>前往成员区恢复</button>
             : <span>{room.phase === "draft" ? readiness?.start[0] ?? "提交协作任务"
             : room.phase === "complete" ? "已完成，正在同步时间线"
             : room.phase === "stopping" ? "在成员区确认停止结果"
             : room.phase === "review" ? readiness?.openAssignments.length ? "完成剩余分工" : "验证产物"
             : readiness?.review.length === 0 ? "在成员区发起复核"
-            : room.workflow?.blocked || unknownLegacyMembers.length ? "在成员区处理暂停并恢复"
             : "等待成员提交结果"}</span>}</div>
         </div>}
         {view === "rooms" && unknownLegacyMembers.length > 0 &&

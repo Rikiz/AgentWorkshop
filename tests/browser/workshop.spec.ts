@@ -62,6 +62,28 @@ test("provisions isolated room members and starts their task on a narrow screen"
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(410);
 });
 
+test("links a paused room to its recovery action before suggesting review", async ({ page }) => {
+  const { cwd } = await (await page.request.get("/api/state")).json();
+  const { id } = await (await page.request.post("/api/rooms", {
+    headers: { "X-Workshop": "1" }, data: { cwd, title: "暂停的调查" },
+  })).json();
+  await page.route("**/api/state", async route => {
+    const response = await route.fetch();
+    const state = await response.json();
+    Object.assign(state.rooms.find((room: { id: string }) => room.id === id), { phase: "active",
+      task: "调查", workflow: { stage: "findings", mode: "analysis", lead: "", jobs: [], revised: false, findings: {}, reviews: {},
+        blocked: "当前 Codex 接口拒绝了所选模型。" } });
+    state.roomReadiness[id] = { start: [], review: [], openAssignments: [] };
+    await route.fulfill({ response, json: state });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: /^协作室/ }).click();
+  await page.getByRole("button", { name: "暂停的调查", exact: true }).click();
+  await expect(page.getByRole("alert")).toContainText("当前 Codex 接口拒绝了所选模型");
+  await page.getByRole("button", { name: "前往成员区恢复" }).click();
+  await expect(page.getByRole("button", { name: "恢复当前检查点" })).toBeFocused();
+});
+
 test("clones room settings into a new room in the same workspace group", async ({ page }) => {
   const { cwd } = await (await page.request.get("/api/state")).json();
   const post = (path: string, data: object) => page.request.post("/api" + path, { headers: { "X-Workshop": "1" }, data });

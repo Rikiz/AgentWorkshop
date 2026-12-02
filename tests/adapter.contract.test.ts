@@ -25,6 +25,7 @@ const assert = require("node:assert/strict");
 const line = require("node:readline").createInterface({input:process.stdin});
 const send = value => console.log(JSON.stringify(value));
 const notify = (method, props) => send({method,params:{threadId:"fixture",...props}});
+let turns = 0;
 line.on("line", raw => {
   const {id, method, params} = JSON.parse(raw);
   const thread = {id:"fixture",cwd:process.cwd(),name:"Fixture"};
@@ -36,8 +37,17 @@ line.on("line", raw => {
     return response({thread});
   }
   if (method === "turn/start") {
-    assert.equal(params.input[0].text,"query");
+    assert.equal(params.model,"fixture-model");
     assert.equal(params.sandboxPolicy.type,"readOnly");
+    if (turns++ > 0) {
+      assert.equal(params.input[0].text,"retry");
+      response({turn:{id:"second"}});
+      notify("turn/completed",{turn:{id:"second",status:"failed",error:{
+        message: JSON.stringify({error:{code:"model_not_found",message:"hidden provider details"}}),
+      }}});
+      return;
+    }
+    assert.equal(params.input[0].text,"query");
     notify("item/agentMessage/delta",{turnId:"previous",delta:"stale"});
     notify("item/reasoning/textDelta",{turnId:"turn",delta:"private"});
     notify("item/agentMessage/delta",{turnId:"turn",delta:"hi"});
@@ -47,7 +57,7 @@ line.on("line", raw => {
   }
 });
 `);
-  const adapter = new CodexAdapter(harness("codex"), mock.file, mock.directory);
+  const adapter = new CodexAdapter(harness("codex"), mock.file, mock.directory, { ...process.env, WORKSHOP_CODEX_MODEL: "fixture-model" });
   try {
     expect(await adapter.list()).toHaveLength(1);
     const session = await adapter.create({ cwd: mock.directory, title: "Fixture" });
@@ -56,6 +66,11 @@ line.on("line", raw => {
     await expect.poll(() => seen.map(value => value.kind)).toEqual(["text", "text", "turn"]);
     expect(seen[0]).toEqual({ kind: "text", text: "hi", mode: "delta" });
     expect(seen[2]).toMatchObject({ state: "completed" });
+    await adapter.send(session, "retry", value => seen.push(value));
+    await expect.poll(() => seen.at(-1)).toMatchObject({
+      kind: "turn", state: "failed", text: expect.stringContaining("当前 Codex 接口拒绝了所选模型"),
+    });
+    expect(seen.at(-1)?.text).not.toContain("hidden provider details");
   } finally {
     await adapter.close();
     await mock.cleanup();
