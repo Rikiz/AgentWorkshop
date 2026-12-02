@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { execFileSync } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -125,6 +126,89 @@ it("shares a workspace, preserves Unicode, and persists and verifies artifacts",
     await server.close();
     await rm(root, { force: true, recursive: true });
   }
+});
+
+it("clones a room into independent sessions with an empty task and board", async () => {
+  const { server, rooms, sessions } = await createServer(":memory:", process.cwd(), { scanNative: false });
+  const origin = "http://127.0.0.1";
+  try {
+    const source = await rooms.create("源协作室", process.cwd());
+    const one = await rooms.provision(source.id, "mock", "一号", origin);
+    const two = await rooms.provision(source.id, "mock", "二号", origin);
+    rooms.setLead(source.id, two.id);
+    rooms.addRecord(source.id, "decision", "源协作室的决策");
+    rooms.start(source.id, "源协作室的任务", "manual");
+
+    const response = await server.inject({
+      method: "POST", url: `/api/rooms/${source.id}/clone`,
+      headers: { host: "127.0.0.1", "x-workshop": "1" }, payload: { title: "下一项任务" },
+    });
+    expect(response.statusCode).toBe(200);
+    const { room, failedMembers } = response.json();
+    expect(failedMembers).toEqual([]);
+    expect(room).toMatchObject({ cwd: source.cwd, title: "下一项任务", phase: "draft", snapshot: [], remaining: 12 });
+    expect(room.id).not.toBe(source.id);
+    expect(room.task).toBeUndefined();
+    expect(rooms.inbox(room.id)).toEqual([]);
+    expect(rooms.records(room.id)).toEqual([]);
+    expect(room.members).toHaveLength(2);
+    expect(room.members).not.toContain(one.id);
+    expect(room.members).not.toContain(two.id);
+    expect(room.members.map((id: string) => sessions.get(id).title)).toEqual(["一号", "二号"]);
+    expect(room.preferredLead).toBe(room.members[1]);
+    rooms.start(room.id, "下一项独立任务", "manual");
+    await rooms.stop(room.id);
+    expect(rooms.get(source.id).phase).toBe("active");
+    expect(rooms.get(source.id).task).toBe("源协作室的任务");
+    await expect.poll(() => sessions.get(one.id).state).toBe("completed");
+  } finally { await server.close(); }
+});
+
+it("gives writable cloned members fresh Git worktrees", async () => {
+  const root = await mkdtemp(join(tmpdir(), "workshop-clone-"));
+  const repo = join(root, "repo");
+  const { server, rooms, sessions } = await createServer(join(root, "db"), root, { scanNative: false });
+  const runGit = (args: string[]) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const origin = "http://127.0.0.1";
+  try {
+    runGit(["init", "--template=", repo]);
+    runGit(["-C", repo, "-c", "user.name=Workshop", "-c", "user.email=workshop@example.invalid",
+      "-c", "core.hooksPath=disabled-hooks", "commit", "--allow-empty", "--no-gpg-sign", "-m", "fixture"]);
+    const adapter = new MockAdapter();
+    sessions.adapters.set("mock", Object.assign(adapter, {
+      harness: { ...adapter.harness, capabilities: [...adapter.harness.capabilities, "workspaceWrite" as const] },
+    }));
+    const source = await rooms.create("可写协作室", repo);
+    const writer = await rooms.provision(source.id, "mock", "实现者", origin, true);
+    const { room, failedMembers } = await rooms.clone(source.id, "副本", origin);
+    expect(failedMembers).toEqual([]);
+    const cloned = sessions.get(room.members[0]);
+    expect(cloned.workspaceWrite).toBe(true);
+    expect(cloned.cwd).not.toBe(source.cwd);
+    expect(cloned.cwd).not.toBe(writer.cwd);
+    expect(runGit(["-C", cloned.cwd, "rev-parse", "HEAD"])).toBe(runGit(["-C", writer.cwd, "rev-parse", "HEAD"]));
+  } finally {
+    await server.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it("keeps successful members when a clone encounters a provisioning failure", async () => {
+  const { server, rooms, sessions } = await createServer(":memory:", process.cwd(), { scanNative: false });
+  const origin = "http://127.0.0.1";
+  try {
+    const source = await rooms.create("源协作室", process.cwd());
+    const one = await rooms.provision(source.id, "mock", "一号", origin);
+    await rooms.provision(source.id, "mock", "二号", origin);
+    rooms.setLead(source.id, one.id);
+    vi.spyOn(sessions.adapters.get("mock")!, "create").mockRejectedValueOnce(new Error("失败"));
+    const { room, failedMembers } = await rooms.clone(source.id, "副本", origin);
+    expect(failedMembers).toEqual(["一号"]);
+    expect(room.members).toHaveLength(1);
+    expect(room.preferredLead).toBeUndefined();
+    await rooms.provision(room.id, "mock", "一号", origin);
+    expect(rooms.readiness(rooms.get(room.id)).start).toEqual([]);
+  } finally { await server.close(); }
 });
 
 it("stops member turns, cancels undelivered messages, and keeps other sessions running", async () => {

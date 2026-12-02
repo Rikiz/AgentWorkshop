@@ -62,6 +62,31 @@ test("provisions isolated room members and starts their task on a narrow screen"
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(410);
 });
 
+test("clones room settings into a new room in the same workspace group", async ({ page }) => {
+  const { cwd } = await (await page.request.get("/api/state")).json();
+  const post = (path: string, data: object) => page.request.post("/api" + path, { headers: { "X-Workshop": "1" }, data });
+  const source = await (await post("/rooms", { cwd, title: "复制来源" })).json();
+  const member = await (await post(`/rooms/${source.id}/provision`, { harness: "mock", title: "调查员" })).json();
+  await post(`/rooms/${source.id}/lead`, { member: member.id });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: /^协作室/ }).click();
+  const workspace = page.getByRole("region", { name: source.cwd, exact: true });
+  await workspace.getByRole("button", { name: source.title, exact: true }).click();
+  await page.getByRole("button", { name: "复制协作室", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "复制协作室" });
+  await dialog.getByLabel("名称").fill("独立调查");
+  await dialog.getByRole("button", { name: "创建副本" }).click();
+
+  await expect(page.getByRole("heading", { name: "独立调查" })).toBeVisible();
+  await expect(workspace.getByRole("button", { name: source.title, exact: true })).toBeVisible();
+  await expect(workspace.getByRole("button", { name: "独立调查", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "查看 调查员 的会话" })).toBeVisible();
+  const lead = page.getByLabel("选择主 Agent");
+  await expect(lead.locator("option:checked")).toHaveText("调查员");
+  expect(await lead.inputValue()).not.toBe(member.id);
+});
+
 test("persists the chosen lead and distinguishes conversation roles with selectable avatars", async ({ page }) => {
   await page.setViewportSize({ width: 410, height: 900 });
   const { cwd } = await (await page.request.get("/api/state")).json();

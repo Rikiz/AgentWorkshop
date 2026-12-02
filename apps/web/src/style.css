@@ -13,12 +13,15 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 .brand>span{display:grid;place-items:center;background:#214c3a;color:white;border-radius:9px;width:38px;height:38px}
 .brand small{display:block;font-size:11px;color:var(--muted);font-weight:500;margin-top:2px}
 nav{display:grid;gap:3px}
-nav button,.sidebar-list>button{background:transparent;border-color:transparent;justify-content:flex-start;text-align:left;min-width:0}
+nav button,.sidebar-list>button,.room-group>button{background:transparent;border-color:transparent;justify-content:flex-start;text-align:left;min-width:0}
 nav button span{margin-left:auto;color:var(--muted);font-variant-numeric:tabular-nums}
-nav button.current,.sidebar-list>button.selected{background:#dce6d9;color:#1a4b39}
+nav button.current,.sidebar-list>button.selected,.room-group>button.selected{background:#dce6d9;color:#1a4b39}
 .sidebar-list{margin-top:26px;border-top:1px solid #d6ddd1;overflow:auto;display:grid;align-content:start;gap:3px}
-.sidebar-list>button span{overflow:hidden;text-overflow:ellipsis}
-.sidebar-list>button svg{flex-shrink:0}
+.sidebar-list>button span,.room-group span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sidebar-list>button svg,.room-group svg{flex-shrink:0}
+.room-group{display:grid;gap:3px;min-width:0}
+.room-group .section-label{justify-content:flex-start;gap:6px;margin:0;text-transform:none;letter-spacing:normal}
+.room-group>button{padding-left:22px}
 .section-label{display:flex;justify-content:space-between;align-items:center;text-transform:uppercase;letter-spacing:.08em;font-size:10px;font-weight:750;color:var(--muted);padding:10px 4px 4px 10px}
 .section-label button{padding:4px;border:0;background:transparent}
 .connection{margin-top:auto;padding:13px 6px 0;color:var(--muted);font-size:11px;display:flex;align-items:center;gap:8px}

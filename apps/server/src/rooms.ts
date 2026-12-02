@@ -77,6 +77,37 @@ export class RoomRuntime {
     return this.persist({ id: randomUUID(), title: safeText(title), cwd: directory, phase: "draft", members: [], snapshot: [], remaining: 12 }, "已创建协作室。");
   }
 
+  async clone(sourceId: string, title: string, origin: string) {
+    const source = this.get(sourceId);
+    if (this.preparing.has(sourceId)) throw new WorkshopError(409, "请等待源协作室完成成员设置。");
+    if (!source.cwd) throw new WorkshopError(409, "请先设置源协作室的工作目录。");
+    const members = source.members.map(id => this.sessions.get(id));
+    for (const member of members) this.requireProvisioningAdapter(member.harness, member.workspaceWrite);
+
+    const room = await this.create(title, source.cwd);
+    const failedMembers: string[] = [];
+    let preferredLead: string | undefined;
+    this.preparing.add(room.id);
+    try {
+      for (const member of members) {
+        try {
+          const created = await this.provisionMember(room, member.harness, member.title, origin, member.workspaceWrite);
+          if (source.preferredLead === member.id) preferredLead = created.id;
+        } catch (error) {
+          failedMembers.push(member.title);
+          const reason = error instanceof WorkshopError ? error.message : "Agent 创建会话失败。";
+          this.store.append({ scope: room.id, kind: "room", text: `${member.title} 未能复制。${reason}` });
+        }
+      }
+      const cloned = this.persist({ ...this.get(room.id), preferredLead }, failedMembers.length
+        ? "已保留成功创建的成员。可以在成员面板补加其余成员。"
+        : "已复制协作室配置，并创建独立会话。");
+      return { room: cloned, failedMembers };
+    } finally {
+      this.preparing.delete(room.id);
+    }
+  }
+
   async setWorkspace(id: string, cwd: string) {
     const directory = await workspacePath(cwd);
     const room = this.get(id);
@@ -109,6 +140,7 @@ export class RoomRuntime {
     const room = this.get(roomId);
     if (!room.members.includes(member)) throw new WorkshopError(404, "找不到该协作室成员。");
     if (["active", "stopping"].includes(room.phase)) throw new WorkshopError(409, "任务执行或停止期间无法解除关联。");
+    if (this.preparing.has(roomId)) throw new WorkshopError(409, "请等待协作室完成成员设置。");
     for (const [key, identity] of this.tokens) {
       if (identity.room === roomId && identity.member === member) this.tokens.delete(key);
     }
@@ -119,6 +151,7 @@ export class RoomRuntime {
   setLead(id: string, member?: string) {
     const room = this.get(id);
     if (room.phase !== "draft") throw new WorkshopError(409, "请在开始任务前选择主 Agent。");
+    if (this.preparing.has(id)) throw new WorkshopError(409, "请等待协作室完成成员设置。");
     if (member && !room.members.includes(member)) throw new WorkshopError(404, "找不到该协作室成员。");
     if (room.preferredLead === member) return room;
     return this.persist({ ...room, preferredLead: member }, member
@@ -129,14 +162,28 @@ export class RoomRuntime {
   async provision(roomId: string, harness: string, title: string, origin: string, workspaceWrite?: boolean) {
     const room = this.get(roomId);
     if (room.phase !== "draft" || this.preparing.has(roomId)) throw new WorkshopError(409, "协作室暂时无法添加成员。");
-    if (!room.cwd) throw new WorkshopError(409, "请先设置协作室的工作目录。");
     if (room.members.length >= 8) throw new WorkshopError(409, "协作室成员数量已达上限。");
+    this.preparing.add(roomId);
+    try {
+      return await this.provisionMember(room, harness, title, origin, workspaceWrite);
+    } finally {
+      this.preparing.delete(roomId);
+    }
+  }
+
+  private requireProvisioningAdapter(harness: string, workspaceWrite?: boolean) {
     const adapter = this.sessions.adapters.get(harness);
-    if (!adapter) throw new WorkshopError(409, "这个 Agent 接口当前不可用。");
+    if (!adapter?.harness.capabilities.includes("create")) throw new WorkshopError(409, "这个 Agent 接口当前无法创建会话。");
     if (workspaceWrite && !adapter.harness.capabilities.includes("workspaceWrite")) {
       throw new WorkshopError(409, "这个 Agent 不支持受管 Git worktree 写入。");
     }
-    this.preparing.add(roomId);
+    return adapter;
+  }
+
+  private async provisionMember(room: Room, harness: string, title: string, origin: string, workspaceWrite?: boolean) {
+    const roomId = room.id;
+    if (!room.cwd) throw new WorkshopError(409, "请先设置协作室的工作目录。");
+    const adapter = this.requireProvisioningAdapter(harness, workspaceWrite);
     let worktree: string | undefined;
     let worktreeAdded = false;
     try {
@@ -175,7 +222,7 @@ export class RoomRuntime {
         await run("git", ["-C", room.cwd, "worktree", "remove", "--force", worktree], { timeout: 5000 }).catch(() => undefined);
       }
       throw error;
-    } finally { this.preparing.delete(roomId); }
+    }
   }
 
   async stop(id: string, member?: string) {

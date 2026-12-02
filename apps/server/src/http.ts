@@ -106,6 +106,10 @@ export async function createServer(db: string, cwd: string, options: { scanNativ
     const { title, cwd } = z.object({ title: titleSchema, cwd: cwdSchema }).parse(request.body);
     return rooms.create(title, cwd);
   });
+  server.post("/api/rooms/:id/clone", async request => {
+    const { title } = z.object({ title: titleSchema }).parse(request.body);
+    return rooms.clone(idSchema.parse(request.params).id, title, `http://${request.headers.host}`);
+  });
   server.post("/api/rooms/:id/workspace", async request => {
     const { cwd } = z.object({ cwd: cwdSchema }).parse(request.body);
     return rooms.setWorkspace(idSchema.parse(request.params).id, cwd);

@@ -124,8 +124,9 @@ function ResourceStatus({ resource, empty }: {
   return null;
 }
 
-function RoomPanel({ room, readiness, cwd, sessions, available, pending, perform, refreshKey, open, focusTarget, taskMode, avatars }: {
+function RoomPanel({ room, readiness, cwd, sessions, available, assignedSessions, pending, perform, refreshKey, open, clone, focusTarget, taskMode, avatars }: {
   room: Room; cwd: string; sessions: Session[]; available: Harness[]; pending: boolean;
+  assignedSessions: Set<string>; clone: (trigger: HTMLElement) => void;
   readiness?: RoomReadiness; perform: (work: () => Promise<void>) => Promise<void>;
   refreshKey: number; open: (id: string) => void; focusTarget?: string; taskMode: RoomTaskMode; avatars: AgentAvatars;
 }) {
@@ -153,7 +154,7 @@ function RoomPanel({ room, readiness, cwd, sessions, available, pending, perform
   useEffect(() => {
     if (action === "finalize") verification.current?.querySelector<HTMLInputElement>('[name="expected"]')?.focus();
   }, [action, artifact]);
-  const candidates = sessions.filter(session => session.owned && session.cwd === room.cwd && !session.workspaceWrite && !room.members.includes(session.id) && !["unknown", "running"].includes(session.state));
+  const candidates = sessions.filter(session => session.owned && session.cwd === room.cwd && !session.workspaceWrite && !assignedSessions.has(session.id) && !["unknown", "running"].includes(session.state));
   function verify(entry?: Extract<RoomRecord, { kind: "artifact" }>) {
     setArtifact(entry);
     setAction("finalize");
@@ -210,6 +211,7 @@ function RoomPanel({ room, readiness, cwd, sessions, available, pending, perform
       </div>}
     </li>; })}</ul>
     <div className="room-controls">
+      {room.cwd && <button disabled={pending} onClick={event => clone(event.currentTarget)}>复制协作室</button>}
       {room.phase === "draft" && (!room.cwd || !room.members.length) &&
         <button onClick={() => setAction("workspace")}><Folder size={14}/> 设置工作目录</button>}
       {room.phase === "draft" && room.cwd && <><button onClick={() => setAction("provision")}><Plus size={14}/> 添加成员</button>
@@ -318,6 +320,7 @@ function App() {
   const [roomTab, setRoomTab] = useState<"activity" | "details">("activity");
   const [focusTarget, setFocusTarget] = useState<string>();
   const [dialog, setDialog] = useState<"session" | "room">();
+  const [cloneSource, setCloneSource] = useState<Room>();
   const modal = useRef<HTMLDialogElement>(null);
   const dialogTrigger = useRef<HTMLElement>(undefined);
   const [online, setOnline] = useState(false);
@@ -385,6 +388,13 @@ function App() {
   const session = state.sessions.find(item => item.id === selected);
   const compared = state.sessions.find(item => item.id === comparison && item.id !== selected);
   const room = state.rooms.find(item => item.id === selected);
+  const roomGroups = new Map<string | undefined, Room[]>();
+  for (const item of state.rooms) {
+    const group = roomGroups.get(item.cwd);
+    if (group) group.push(item);
+    else roomGroups.set(item.cwd, [item]);
+  }
+  const assignedSessions = new Set(state.rooms.flatMap(item => item.members));
   const agentAvatars = useMemo(() => resolveAgentAvatars(state.sessions, state.rooms, avatarPreferences), [state.sessions, state.rooms, avatarPreferences]);
   const sessionRoom = session && state.rooms.find(item => item.members.includes(session.id));
   const sessionAvatar = session && (agentAvatars.get(session.id) ?? "robot");
@@ -443,9 +453,10 @@ function App() {
     setRoomTab(state.rooms.find(item => item.id === id)?.phase === "draft" ? "details" : "activity");
     setSelected(id); setView(target); setError(""); setTranscript(undefined); setFocusTarget(undefined);
   }
-  function openDialog(kind: "session" | "room", trigger: HTMLElement) {
+  function openDialog(kind: "session" | "room", trigger: HTMLElement, source?: Room) {
     dialogTrigger.current = trigger;
     setError("");
+    setCloneSource(source);
     setDialog(kind);
   }
   function closeDialog() {
@@ -454,12 +465,19 @@ function App() {
   }
   function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (pending) return;
     const data = Object.fromEntries(new FormData(event.currentTarget));
     void perform(async () => {
-      const created = await api<{ id: string }>(dialog === "room" ? "/rooms" : "/sessions", data);
+      const cloned = cloneSource && await api<{ room: Room; failedMembers: string[] }>(
+        `/rooms/${cloneSource.id}/clone`, { title: data.title },
+      );
+      const created = cloned ? cloned.room : await api<{ id: string }>(dialog === "room" ? "/rooms" : "/sessions", data);
       pick(created.id, dialog === "room" ? "rooms" : "sessions");
       if (dialog === "room") setRoomTab("details");
       closeDialog();
+      if (cloned?.failedMembers.length) {
+        setError(`这些成员未能创建新会话：${cloned.failedMembers.join("、")}。可在成员面板重新添加。`);
+      }
     });
   }
   const href = session ? `/sessions/${encodeURIComponent(session.id)}` : "";
@@ -494,7 +512,10 @@ function App() {
           <button title={view === "rooms" ? "新建协作室" : "新建会话"} aria-label={view === "rooms" ? "新建协作室" : "新建会话"} onClick={event => openDialog(view === "rooms" ? "room" : "session", event.currentTarget)}><Plus size={16} /></button>
         </div>
         {view !== "rooms" && <input type="search" aria-label="筛选会话" placeholder="按名称、目录或 Agent 筛选" value={sessionFilter} onChange={event => setSessionFilter(event.target.value)}/>}
-        {view === "rooms" ? state.rooms.map(item => <button className={selected === item.id ? "selected" : ""} key={item.id} onClick={() => pick(item.id, "rooms")}><Layers size={15} /><span>{item.title}</span></button>) :
+        {view === "rooms" ? Array.from(roomGroups, ([cwd, items]) => <section className="room-group" key={cwd ?? ""} aria-label={cwd ?? "未设置工作目录"}>
+          <h2 className="section-label" title={cwd}><Folder size={14}/><span>{cwd ?? "未设置工作目录"}</span></h2>
+          {items.map(item => <button className={selected === item.id ? "selected" : ""} key={item.id} onClick={() => pick(item.id, "rooms")}><Layers size={15} /><span>{item.title}</span></button>)}
+        </section>) :
           visibleSessions.map(item => <button className={selected === item.id ? "selected" : ""} key={item.id} onClick={() => pick(item.id, "sessions")}
             aria-label={item.title} aria-describedby={`session-meta-${item.id}`} title={item.cwd}><Terminal size={15} /><span className="session-list-label"><strong>{item.title}</strong>
             <small id={`session-meta-${item.id}`}>{state.harnesses.find(harness => harness.id === item.harness)?.name ?? item.harness} · {turnLabels[item.state]} · {item.owned ? "受管" : "原生导入"}</small></span></button>)}
@@ -588,7 +609,7 @@ function App() {
             <div className="comparison-heading"><Avatar name={agentAvatars.get(compared.id) ?? "robot"}/><strong>{compared.title}</strong><span className="pill">{turnLabels[compared.state]}</span></div>
             <Timeline events={events.filter(event => event.scope === compared.id)} sessions={state.sessions} avatars={agentAvatars}/>
           </section>}
-          {view === "rooms" && room && <RoomPanel key={room.id} room={room} readiness={readiness} cwd={state.cwd} sessions={state.sessions} available={available} pending={pending} perform={perform} refreshKey={timeline.at(-1)?.seq ?? 0} open={id => pick(id, "sessions", room.id)} focusTarget={focusTarget} taskMode={taskMode} avatars={agentAvatars}/>}
+          {view === "rooms" && room && <RoomPanel key={room.id} room={room} readiness={readiness} cwd={state.cwd} sessions={state.sessions} available={available} assignedSessions={assignedSessions} pending={pending} perform={perform} refreshKey={timeline.at(-1)?.seq ?? 0} open={id => pick(id, "sessions", room.id)} clone={trigger => openDialog("room", trigger, room)} focusTarget={focusTarget} taskMode={taskMode} avatars={agentAvatars}/>}
         </div>
         {(view === "rooms" ? room?.phase === "draft" : session?.owned) && <form className="composer" onSubmit={send}>
           {view === "rooms" && <label className="task-mode">协作方式
@@ -611,8 +632,8 @@ function App() {
       </> : <section className="empty home"><div className="empty-mark">{view === "rooms" ? <Layers size={28}/> : <Terminal size={28}/>}</div><h2>{view === "rooms" ? "打开协作室" : "打开会话"}</h2><p>{view === "rooms" ? "新建协作室，或从侧栏选择已有协作室。" : "新建会话，或从侧栏选择已有会话。"}</p><button onClick={() => setView("harnesses")}><Cpu size={16}/> 查看本机 Agent</button></section>}
     </main>
     {dialog && <dialog ref={modal} className="workspace-dialog" aria-labelledby="dialog-title" onCancel={event => {
-      event.preventDefault(); closeDialog();
-    }} onClick={event => { if (event.target === event.currentTarget) closeDialog(); }} onKeyDown={event => {
+      event.preventDefault(); if (!pending) closeDialog();
+    }} onClick={event => { if (!pending && event.target === event.currentTarget) closeDialog(); }} onKeyDown={event => {
       if (event.key !== "Tab") return;
       const controls = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("input:not([type=hidden]), select, button"))
         .filter(element => !element.matches(":disabled") && element.getClientRects().length > 0);
@@ -621,13 +642,16 @@ function App() {
       if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
       if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
     }}><form className="dialog" onSubmit={create}>
-      <h2 id="dialog-title">{dialog === "room" ? "新建协作室" : "新建会话"}</h2>
-      <label>名称<input name="title" required maxLength={120} placeholder={dialog === "room" ? "实现复核" : "查看项目目录"}/></label>
+      <h2 id="dialog-title">{cloneSource ? "复制协作室" : dialog === "room" ? "新建协作室" : "新建会话"}</h2>
+      <label>名称<input name="title" required maxLength={120} defaultValue={cloneSource ? `${cloneSource.title.slice(0, 117)} 副本` : undefined} placeholder={dialog === "room" ? "实现复核" : "查看项目目录"}/></label>
       {dialog === "session" && <><label>Agent<select name="harness" required>{available.map(harness => <option key={harness.id} value={harness.id}>{harness.name}{harness.status === "mock" ? "（测试适配器）" : ""}</option>)}</select></label>
         </>}
-      <DirectoryField initial={state.cwd} error={error.includes("目录") ? error : undefined}/>
-      {error && !error.includes("目录") && <p role="alert" className="error">{error}</p>}
-      <footer><button type="button" onClick={closeDialog}>取消</button><button className="primary" disabled={pending}>{dialog === "room" ? "创建协作室" : "创建会话"}</button></footer>
+      {cloneSource ? <div>
+        <p>使用「{cloneSource.title}」的成员设置创建独立会话。</p>
+        <div className="path"><Folder size={14}/><span>{cloneSource.cwd}</span></div>
+      </div> : <DirectoryField initial={(dialog === "room" && room?.cwd) || state.cwd} error={error.includes("目录") ? error : undefined}/>}
+      {error && (cloneSource || !error.includes("目录")) && <p role="alert" className="error">{error}</p>}
+      <footer><button type="button" disabled={pending} onClick={closeDialog}>取消</button><button className="primary" disabled={pending}>{cloneSource ? (pending ? "正在复制…" : "创建副本") : dialog === "room" ? "创建协作室" : "创建会话"}</button></footer>
     </form></dialog>}
   </div>;
 }
